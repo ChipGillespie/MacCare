@@ -28,7 +28,18 @@ if [ ! -f "$APP_BUNDLE/Contents/Resources/AppIcon.icns" ]; then
   iconutil -c icns "$PROJECT_DIR/build/AppIcon.iconset" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 fi
 
-codesign --force --deep --sign - "$APP_BUNDLE"
+SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
+if [ -z "$SIGN_IDENTITY" ]; then
+  SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -n 1)"
+fi
+
+if [ -n "$SIGN_IDENTITY" ]; then
+  echo "Signing $APP_BUNDLE with identity: $SIGN_IDENTITY"
+  codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+else
+  echo "No Apple Development identity found; falling back to ad-hoc signing."
+  codesign --force --deep --sign - "$APP_BUNDLE"
+fi
 echo "Built $APP_BUNDLE successfully."
 echo "To install to /Applications, run:"
 echo "  ditto \"$APP_BUNDLE\" /Applications/MacCare.app"

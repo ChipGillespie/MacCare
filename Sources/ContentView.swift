@@ -253,7 +253,9 @@ struct ContentView: View {
             }
         }
         .onChange(of: selectedTab) { _, newTab in
-            if newTab == .largeAndDupes && fileHunter.largeFiles.isEmpty && !fileHunter.isScanning {
+            if newTab == .security {
+                touchID.refreshStatus()
+            } else if newTab == .largeAndDupes && fileHunter.largeFiles.isEmpty && !fileHunter.isScanning {
                 Task { await fileHunter.runScan() }
             } else if newTab == .updater && appUpdater.outdatedItems.isEmpty && !appUpdater.isChecking {
                 Task { await appUpdater.checkForUpdates() }
@@ -1567,7 +1569,15 @@ struct ContentView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            if touchID.sudoStatus == .enabled {
+                            if touchID.isConfiguringSudo {
+                                HStack(spacing: 6) {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text("Complete prompt in Terminal...")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            } else if touchID.sudoStatus == .enabled {
                                 Button("Revert Sudo to Password") {
                                     Task {
                                         let result = await touchID.disableSudoTouchID()

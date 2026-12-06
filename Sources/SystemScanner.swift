@@ -358,11 +358,11 @@ final class SystemScanner: ObservableObject {
     // MARK: - Collectors
 
     nonisolated static var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.4"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.5"
     }
 
     nonisolated static var appBuildNumber: String {
-        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "24"
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "25"
     }
 
     nonisolated static func detectHardwareModel() -> String {

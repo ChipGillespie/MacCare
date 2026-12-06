@@ -1,4 +1,4 @@
-# MacCare 2.4 — Native macOS System Health, Cleanup, Uninstaller & Malware Suite
+# MacCare 2.5 — Native macOS System Health, Cleanup, Uninstaller & Malware Suite
 
 **MacCare** is a lightweight (~2.7 MB), 100% native SwiftUI macOS utility.
 
@@ -10,15 +10,19 @@ It performs **read-only diagnostics first**, dynamically adapts to the Mac hardw
 
 ---
 
-## What's New in 2.4
+## What's New in 2.5
 
-- **Touch ID for privileged tasks.** On Macs equipped with a fingerprint sensor (MacBook Air, MacBook Pro, Apple Silicon Magic Keyboard with Touch ID), MacCare prompts for biometric authentication (`LocalAuthentication`) before performing privileged operations: removing system `LaunchDaemons`, uninstalling privileged helper tools, and purging protected APFS snapshots. Includes an in-app biometric toggle in Security & Login Items and status/setup helper for system-wide terminal `sudo` Touch ID via `/etc/pam.d/sudo_local`.
-- **Network monitor now shows UDP.** UDP listeners and flows were silently dropped before; they now appear alongside TCP (unbound `*:*` sockets are filtered out). Parsing lives in `LsofParser.swift` with a standalone test suite.
-- **Safer duplicate finder.** A fast sampled hash only picks candidates; a **full-content SHA-256** must confirm a match before any file is pre-selected for removal.
-- **Safer admin uninstalls.** Items removed with administrator rights get a unique Trash name per item (no overwrites), and the result reports only moves and Login Item removals that were actually verified.
-- **Honest snapshot sizing.** The purgeable-space card is labeled as an estimate.
+- **Single-prompt Touch ID & in-process `NSAppleScript` elevation.** Eliminated double-prompting on privileged actions: when `/etc/pam.d/sudo_local` (`pam_tid.so`) is active, MacCare elevates directly via single-prompt Touch ID with zero password entry; otherwise it uses in-process `NSAppleScript` so `SecurityAgent` attributes the request directly to `MacCare.app` and caches the authorization right in-process.
+- **Interactive Terminal helper & live status sync for `sudo` Touch ID.** Because macOS 27's `kTCCServiceSystemPolicySysAdminFiles` blocks background AppleScript helpers from modifying `/etc/pam.d/`, **Enable Touch ID for Sudo** now launches a self-cleaning interactive Terminal helper, verifies `/etc/pam.d/sudo_local` (`0444`, `root:wheel`) on disk, and updates the **Configured & Active** badge live (as well as whenever MacCare regains focus).
+- **Automatic `Apple Development` code signing.** `build_app.sh` automatically signs `MacCare.app` with an `Apple Development` certificate from Keychain when available (or `CODESIGN_IDENTITY`), gracefully falling back to ad-hoc signing (`-`) on Macs without one.
+- **Expanded unit tests (`54/54` checks).** Added test coverage in `TouchIDManagerTests.swift` for `NSAppleScript` source escaping, `-128` cancel/error parsing, and PAM Terminal helper generation.
 
-See [Releases](https://github.com/ChipGillespie/MacCare/releases) for earlier versions.
+### Earlier Highlights (2.4)
+- **UDP in Network Monitor:** `LsofParser.swift` surfaces UDP listeners and flows alongside TCP (filtering unbound `*:*` sockets).
+- **Verified Duplicate Finder:** Full-content `SHA-256` confirms candidate matches before pre-selecting copies.
+- **Verified Admin Uninstalls:** Unique per-item Trash names (`mv -n`) and verified removal counts.
+
+See [Releases](https://github.com/ChipGillespie/MacCare/releases) for full version history.
 
 ---
 
@@ -76,9 +80,9 @@ See [Releases](https://github.com/ChipGillespie/MacCare/releases) for earlier ve
 ## Install (DMG Installer or Build from Source)
 
 ### Option A — Quick Install via `.dmg` (No Compiler Required)
-1. Download **`MacCare-v2.4.dmg`** from the [**Latest GitHub Release**](https://github.com/ChipGillespie/MacCare/releases/latest).
-2. Double-click `MacCare-v2.4.dmg` and drag **`MacCare.app`** into **`Applications`**.
-3. On first launch on a new Mac, run `xattr -cr /Applications/MacCare.app` (or right-click `MacCare.app` → **Open**) so macOS Gatekeeper allows the ad-hoc signed bundle.
+1. Download **`MacCare-v2.5.dmg`** from the [**Latest GitHub Release**](https://github.com/ChipGillespie/MacCare/releases/latest).
+2. Double-click `MacCare-v2.5.dmg` and drag **`MacCare.app`** into **`Applications`**.
+3. On first launch on a new Mac, run `xattr -cr /Applications/MacCare.app` (or right-click `MacCare.app` → **Open**) so macOS Gatekeeper allows the bundle.
 
 ### Option B — Build from Source in 10 Seconds
 Clone the repository and run `./build_app.sh` (or `./make_dmg.sh` to create a `.dmg` installer):
@@ -100,7 +104,7 @@ open /Applications/MacCare.app
 ```text
 MacCare/
 ├── Info.plist
-├── build_app.sh                      # Compiles the native SwiftUI .app bundle & generates AppIcon.icns
+├── build_app.sh                      # Compiles & signs the SwiftUI .app bundle (Apple Development or ad-hoc)
 ├── make_dmg.sh                       # Packages MacCare.app + /Applications shortcut into a .dmg installer
 ├── make_icon.swift                   # CoreGraphics squircle icon generator
 ├── docs/screenshots/                 # Native SwiftUI GUI screenshots

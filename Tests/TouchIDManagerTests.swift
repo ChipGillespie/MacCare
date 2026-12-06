@@ -57,15 +57,66 @@ enum TouchIDManagerTests {
         try? FileManager.default.removeItem(at: tmpFile)
         expect(TouchIDManager.getSudoTouchIDStatus(path: tmpFile.path) == .notConfigured, "missing file status should be .notConfigured")
 
-        // 6. Test hardware check returns a valid boolean
-        print("• Hardware and biometrics detection")
+        // 6. Test hardware check invariants (portable across Macs with/without Touch ID and sandboxes)
+        print("• Hardware and biometrics detection invariants")
         let hardware = TouchIDManager.checkHardwareAvailable()
         let enrolled = TouchIDManager.checkBiometricsEnrolled()
-        // On this MacBook Air M2, hardware should be true
-        expect(hardware == true, "hardware should be detected on MacBook Air M2")
-        expect(enrolled == true, "enrolled biometrics should be true on this machine")
+        if enrolled {
+            expect(hardware == true, "if biometrics are enrolled, hardware must be reported available")
+        }
 
-        // 7. Test PrivilegedCommandResult struct properties
+        // 7. Test AppleScript source generation & escaping for NSAppleScript
+        print("• NSAppleScript source formatting and escaping")
+        let simpleScript = TouchIDManager.buildAdminAppleScript(command: "/bin/rm -f '/tmp/a'", prompt: "Remove temp file")
+        expect(
+            simpleScript == "do shell script \"/bin/rm -f '/tmp/a'\" with prompt \"Remove temp file\" with administrator privileges",
+            "simple script with prompt should match expected syntax"
+        )
+
+        let quotedScript = TouchIDManager.buildAdminAppleScript(command: "echo \"hello\\world\"", prompt: "Confirm \"test\"")
+        expect(
+            quotedScript == "do shell script \"echo \\\"hello\\\\world\\\"\" with prompt \"Confirm \\\"test\\\"\" with administrator privileges",
+            "quotes and backslashes should be escaped cleanly"
+        )
+
+        let noPromptScript = TouchIDManager.buildAdminAppleScript(command: "true", prompt: "   ")
+        expect(
+            noPromptScript == "do shell script \"true\" with administrator privileges",
+            "blank prompt should omit with prompt clause"
+        )
+
+        // 8. Test NSAppleScript error dictionary parsing
+        print("• NSAppleScript error parsing")
+        let cancelDict: NSDictionary = [
+            NSAppleScript.errorNumber: -128,
+            NSAppleScript.errorMessage: "User canceled."
+        ]
+        let parsedCancel = TouchIDManager.parseAppleScriptError(cancelDict)
+        expect(parsedCancel.success == false, "cancel should not succeed")
+        expect(parsedCancel.canceled == true, "error -128 should mark canceled = true")
+
+        let failDict: NSDictionary = [
+            NSAppleScript.errorNumber: 1,
+            NSAppleScript.errorMessage: "rm: /protected: Operation not permitted"
+        ]
+        let parsedFail = TouchIDManager.parseAppleScriptError(failDict)
+        expect(parsedFail.success == false, "failure should mark success = false")
+        expect(parsedFail.canceled == false, "error 1 should not mark canceled = true")
+        expect(parsedFail.output.contains("Operation not permitted"), "error message should be preserved")
+
+        // 9. Test sudo_local Terminal helper script generation
+        print("• Sudo PAM Terminal helper script generation")
+        let enableScript = TouchIDManager.buildSudoPamTerminalScript(enable: true)
+        expect(enableScript.hasPrefix("#!/bin/sh"), "enable script should start with #!/bin/sh")
+        expect(enableScript.contains("trap '/bin/rm -f \"$0\"' EXIT"), "enable script should self-clean via EXIT trap")
+        expect(enableScript.contains("pam_tid.so"), "enable script should configure pam_tid.so")
+        expect(enableScript.contains("/bin/chmod 444 /etc/pam.d/sudo_local"), "enable script should enforce 0444 permissions")
+
+        let disableScript = TouchIDManager.buildSudoPamTerminalScript(enable: false)
+        expect(disableScript.hasPrefix("#!/bin/sh"), "disable script should start with #!/bin/sh")
+        expect(disableScript.contains("/bin/rm -f /etc/pam.d/sudo_local"), "disable script should remove sudo_local")
+
+        // 10. Test PrivilegedCommandResult struct properties
         print("• PrivilegedCommandResult initialization")
         let resSuccess = PrivilegedCommandResult(output: "Done", success: true, canceled: false)
         expect(resSuccess.success == true, "success should be true")

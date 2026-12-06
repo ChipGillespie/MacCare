@@ -14,9 +14,7 @@ swiftc -O -parse-as-library \
 echo "\n=== Running TouchIDManager Tests ==="
 OUT2="$(mktemp -d)/touchid-tests"
 swiftc -O -parse-as-library -target arm64-apple-macosx14.0 \
-  "$PROJECT_DIR/Sources/Models.swift" \
   "$PROJECT_DIR/Sources/TouchIDManager.swift" \
-  "$PROJECT_DIR/Sources/SystemScanner.swift" \
   "$PROJECT_DIR/Tests/TouchIDManagerTests.swift" \
   -o "$OUT2"
 "$OUT2"
