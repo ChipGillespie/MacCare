@@ -2,11 +2,21 @@ import Foundation
 import AppKit
 import IOKit
 import CryptoKit
+import MachO
+
+struct RunningAppArchSnapshot: Sendable {
+    let pid: Int32
+    let name: String
+    let isRosetta: Bool
+    let isRegularGUIApp: Bool
+}
 
 @MainActor
 final class SystemScanner: ObservableObject {
     @Published var report: ScanReport?
     @Published var isScanning: Bool = false
+    @Published var isScanningHeavyStorage: Bool = false
+    @Published var hasScannedHeavyStorage: Bool = false
     @Published var scanProgressText: String = "Ready"
     @Published var statusBannerMessage: String?
     @Published var schedule: ScheduleConfig = ScheduleConfig()
@@ -59,8 +69,9 @@ final class SystemScanner: ObservableObject {
 
         let home = homeDir
         let prevSwapouts = report?.metrics.memorySwapoutsCount
+        let runningApps = Self.captureRunningAppSnapshots()
         let newReport = await Task.detached(priority: .userInitiated) { () -> ScanReport in
-            let metrics = Self.collectSystemMetrics(previousSwapouts: prevSwapouts)
+            let metrics = Self.collectSystemMetrics(previousSwapouts: prevSwapouts, runningAppSnapshots: runningApps)
             let recommendations = Self.collectRecommendations(homeDir: home)
             let security = Self.collectSecurityAudit(homeDir: home)
             return ScanReport(
@@ -72,17 +83,53 @@ final class SystemScanner: ObservableObject {
         }.value
 
         self.report = newReport
+        self.hasScannedHeavyStorage = false
         saveReport(newReport)
         isScanning = false
         scanProgressText = "Last scan completed at \( newReport.timestamp.formatted(date: .abbreviated, time: .shortened) )"
+    }
+
+    /// Opt-in on-demand scan of ~/Library/Application Support, non-Apple Containers, and iCloud Mobile Documents.
+    /// Kept off launch to avoid slow disk I/O and macOS TCC prompts on Apple app containers.
+    func scanHeavyAppContainersAndSupport() async {
+        guard !isScanning, !isScanningHeavyStorage else { return }
+        guard var current = report else { return }
+        isScanningHeavyStorage = true
+        statusBannerMessage = nil
+
+        let home = homeDir
+        let existingPaths = Set(
+            current.recommendations
+                .filter { $0.id != "icloud-drive-cache" && !$0.id.hasPrefix("dyn-appstore-") }
+                .map { URL(fileURLWithPath: $0.path).standardized.path }
+        )
+
+        let discovered = await Task.detached(priority: .userInitiated) {
+            Self.collectHeavyStorageRecommendations(homeDir: home, excludingPaths: existingPaths)
+        }.value
+
+        current.recommendations.removeAll { $0.id == "icloud-drive-cache" || $0.id.hasPrefix("dyn-appstore-") }
+        current.recommendations.append(contentsOf: discovered)
+        current.recommendations.sort { $0.sizeBytes > $1.sizeBytes }
+        self.report = current
+        self.hasScannedHeavyStorage = true
+        saveReport(current)
+        isScanningHeavyStorage = false
+
+        if discovered.isEmpty {
+            statusBannerMessage = "Scanned Application Support, non-Apple Containers, and Mobile Documents — no items >= 250 MB found."
+        } else {
+            statusBannerMessage = "Found \(discovered.count) large app container / support store(s) (>= 250 MB)."
+        }
     }
 
     /// Refreshes lightweight live telemetry (memory, swap, thermal, battery, storage) without re-running full disk scans.
     func refreshQuickMetrics() async {
         guard !isScanning else { return }
         let prevSwapouts = report?.metrics.memorySwapoutsCount
+        let runningApps = Self.captureRunningAppSnapshots()
         let freshMetrics = await Task.detached(priority: .userInitiated) {
-            Self.collectSystemMetrics(previousSwapouts: prevSwapouts)
+            Self.collectSystemMetrics(previousSwapouts: prevSwapouts, runningAppSnapshots: runningApps)
         }.value
 
         if var current = report {
@@ -425,11 +472,11 @@ final class SystemScanner: ObservableObject {
     // MARK: - Collectors
 
     nonisolated static var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.6"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.6.1"
     }
 
     nonisolated static var appBuildNumber: String {
-        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "26"
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "27"
     }
 
     nonisolated static func detectHardwareModel() -> String {
@@ -555,7 +602,23 @@ final class SystemScanner: ObservableObject {
         return true
     }
 
-    nonisolated static func collectSystemMetrics(previousSwapouts: Int64? = nil) -> SystemMetrics {
+    @MainActor
+    static func captureRunningAppSnapshots() -> [RunningAppArchSnapshot] {
+        NSWorkspace.shared.runningApplications.map { app in
+            let name = app.localizedName ?? app.bundleURL?.deletingPathExtension().lastPathComponent ?? "Intel Process"
+            return RunningAppArchSnapshot(
+                pid: app.processIdentifier,
+                name: name,
+                isRosetta: app.executableArchitecture == NSBundleExecutableArchitectureX86_64,
+                isRegularGUIApp: app.activationPolicy == .regular
+            )
+        }
+    }
+
+    nonisolated static func collectSystemMetrics(
+        previousSwapouts: Int64? = nil,
+        runningAppSnapshots: [RunningAppArchSnapshot]? = nil
+    ) -> SystemMetrics {
         var m = SystemMetrics()
 
         m.macModel = detectHardwareModel()
@@ -731,13 +794,16 @@ final class SystemScanner: ObservableObject {
             }
         }
 
-        // Apple Silicon Architecture Audit (Running Rosetta 2 processes + /Applications binary audit)
+        // Apple Silicon Architecture Audit (Running Rosetta 2 processes + /Applications Mach-O binary audit)
         var rosettaProcs: [String] = []
-        for app in NSWorkspace.shared.runningApplications {
-            if app.executableArchitecture == NSBundleExecutableArchitectureX86_64 {
-                let name = app.localizedName ?? app.bundleURL?.deletingPathExtension().lastPathComponent ?? "Intel Process"
-                if !rosettaProcs.contains(name) {
-                    rosettaProcs.append(name)
+        var guiPids = Set<Int32>()
+        if let snapshots = runningAppSnapshots {
+            for app in snapshots {
+                if app.isRosetta && !rosettaProcs.contains(app.name) {
+                    rosettaProcs.append(app.name)
+                }
+                if app.isRegularGUIApp && app.pid > 0 {
+                    guiPids.insert(app.pid)
                 }
             }
         }
@@ -747,15 +813,11 @@ final class SystemScanner: ObservableObject {
         var universalCount = 0
         if let appEntries = try? FileManager.default.contentsOfDirectory(atPath: "/Applications") {
             for entry in appEntries where entry.hasSuffix(".app") {
-                if let bundle = Bundle(path: "/Applications/\(entry)"),
-                   let archs = bundle.executableArchitectures {
-                    let hasArm64 = archs.contains(NSNumber(value: NSBundleExecutableArchitectureARM64))
-                    let hasX86 = archs.contains(NSNumber(value: NSBundleExecutableArchitectureX86_64))
-                    if hasX86 && !hasArm64 {
-                        intelOnlyCount += 1
-                    } else if hasX86 && hasArm64 {
-                        universalCount += 1
-                    }
+                let archs = inspectAppBundleArchitectures(at: "/Applications/\(entry)")
+                if archs.hasX86 && !archs.hasArm64 {
+                    intelOnlyCount += 1
+                } else if archs.hasX86 && archs.hasArm64 {
+                    universalCount += 1
                 }
             }
         }
@@ -763,13 +825,76 @@ final class SystemScanner: ObservableObject {
         m.universalAppsCount = universalCount
 
         // Top CPU/Sustained & Top RAM Processes
-        m.topCPUProcesses = parseProcessList(runShell("/bin/ps", args: ["-Aceo", "pid,rss,pmem,pcpu,cputime,comm", "-r"]))
-        m.topMemoryProcesses = parseProcessList(runShell("/bin/ps", args: ["-Aceo", "pid,rss,pmem,pcpu,cputime,comm", "-m"]))
+        m.topCPUProcesses = parseProcessList(runShell("/bin/ps", args: ["-Aceo", "pid,rss,pmem,pcpu,cputime,comm", "-r"]), guiPids: guiPids)
+        m.topMemoryProcesses = parseProcessList(runShell("/bin/ps", args: ["-Aceo", "pid,rss,pmem,pcpu,cputime,comm", "-m"]), guiPids: guiPids)
 
         return m
     }
 
-    nonisolated private static func parseProcessList(_ psOut: String) -> [ProcessSummary] {
+    nonisolated static func inspectAppBundleArchitectures(at appPath: String) -> (hasArm64: Bool, hasX86: Bool) {
+        let infoPlistPath = "\(appPath)/Contents/Info.plist"
+        var execName = URL(fileURLWithPath: appPath).deletingPathExtension().lastPathComponent
+        if let plistData = FileManager.default.contents(atPath: infoPlistPath),
+           let plist = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any],
+           let bundleExec = plist["CFBundleExecutable"] as? String,
+           !bundleExec.isEmpty {
+            execName = bundleExec
+        }
+        let execPath = "\(appPath)/Contents/MacOS/\(execName)"
+        return machOArchitectures(at: execPath)
+    }
+
+    nonisolated static func machOArchitectures(at executablePath: String) -> (hasArm64: Bool, hasX86: Bool) {
+        guard let fh = FileHandle(forReadingAtPath: executablePath) else { return (false, false) }
+        defer { try? fh.close() }
+        guard let data = try? fh.read(upToCount: 4096), data.count >= 8 else { return (false, false) }
+
+        func readUInt32LE(_ offset: Int) -> UInt32 {
+            data.withUnsafeBytes { raw in
+                guard offset + 4 <= raw.count else { return 0 }
+                return UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+            }
+        }
+
+        func readUInt32BE(_ offset: Int) -> UInt32 {
+            data.withUnsafeBytes { raw in
+                guard offset + 4 <= raw.count else { return 0 }
+                return UInt32(bigEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+            }
+        }
+
+        var hasArm64 = false
+        var hasX86 = false
+
+        func recordCPU(_ cpuType: Int32) {
+            if cpuType == CPU_TYPE_ARM64 {
+                hasArm64 = true
+            } else if cpuType == CPU_TYPE_X86_64 || cpuType == CPU_TYPE_X86 {
+                hasX86 = true
+            }
+        }
+
+        let magicLE = readUInt32LE(0)
+        let magicBE = readUInt32BE(0)
+
+        if magicLE == MH_MAGIC_64 || magicLE == MH_MAGIC {
+            recordCPU(Int32(bitPattern: readUInt32LE(4)))
+        } else if magicBE == MH_MAGIC_64 || magicBE == MH_MAGIC {
+            recordCPU(Int32(bitPattern: readUInt32BE(4)))
+        } else if magicBE == FAT_MAGIC || magicBE == FAT_MAGIC_64 {
+            let stride = (magicBE == FAT_MAGIC_64) ? 32 : 20
+            let archCount = Int(min(readUInt32BE(4), 64))
+            for idx in 0..<archCount {
+                let offset = 8 + idx * stride
+                guard offset + 4 <= data.count else { break }
+                recordCPU(Int32(bitPattern: readUInt32BE(offset)))
+            }
+        }
+
+        return (hasArm64, hasX86)
+    }
+
+    nonisolated private static func parseProcessList(_ psOut: String, guiPids: Set<Int32> = []) -> [ProcessSummary] {
         let lines = psOut.components(separatedBy: .newlines).dropFirst()
         var procs: [ProcessSummary] = []
         for line in lines.prefix(6) {
@@ -783,7 +908,8 @@ final class SystemScanner: ObservableObject {
                     cpuPercent: "\(parts[3])%",
                     memPercent: "\(parts[2])%",
                     rssMB: rssKB / 1024.0,
-                    cpuTime: String(parts[4])
+                    cpuTime: String(parts[4]),
+                    isGUIApp: guiPids.contains(pid)
                 ))
             }
         }
@@ -1119,18 +1245,7 @@ final class SystemScanner: ObservableObject {
                 defaultSelected: false
             ),
 
-            // 4. Mail & Messages Attachments
-            (
-                id: "mail-downloads",
-                title: "Apple Mail Downloaded Attachments Cache",
-                subtitle: "~/Library/Containers/com.apple.mail/Data/Library/Mail Downloads",
-                explanation: "Local copies of email attachments you opened in Mail. Original attachments remain on your mail server.",
-                path: "\(homeDir)/Library/Containers/com.apple.mail/Data/Library/Mail Downloads",
-                category: .mailAndMessages,
-                safety: .safe,
-                action: .trashContents,
-                defaultSelected: false
-            ),
+            // 4. Mail & Messages Attachments (bounded fast enumerator; Apple containers excluded)
             (
                 id: "mail-storage",
                 title: "Apple Mail Local Mailbox Store",
@@ -1167,40 +1282,7 @@ final class SystemScanner: ObservableObject {
                 defaultSelected: false
             ),
 
-            // 6. App Storage, VMs & iCloud Containers
-            (
-                id: "icloud-drive-cache",
-                title: "iCloud Drive Local Cache (Mobile Documents)",
-                subtitle: "~/Library/Mobile Documents",
-                explanation: "Locally downloaded iCloud Drive files. Use 'Remove Download' in Finder rather than deleting files here.",
-                path: "\(homeDir)/Library/Mobile Documents",
-                category: .appStorage,
-                safety: .caution,
-                action: .revealOnly,
-                defaultSelected: false
-            ),
-            (
-                id: "docker-vm-store",
-                title: "Docker Desktop Disk Images & Containers",
-                subtitle: "~/Library/Containers/com.docker.docker",
-                explanation: "Docker VM disk images and container layers can consume many gigabytes. Review in Docker Desktop before pruning.",
-                path: "\(homeDir)/Library/Containers/com.docker.docker",
-                category: .appStorage,
-                safety: .review,
-                action: .revealOnly,
-                defaultSelected: false
-            ),
-            (
-                id: "utm-vm-store",
-                title: "UTM Virtual Machines",
-                subtitle: "~/Library/Containers/com.utmapp.UTM/Data/Documents",
-                explanation: "Virtual machine disk images managed by UTM. Review old VMs before removing.",
-                path: "\(homeDir)/Library/Containers/com.utmapp.UTM/Data/Documents",
-                category: .appStorage,
-                safety: .review,
-                action: .revealOnly,
-                defaultSelected: false
-            ),
+            // 6. VM Bundles & Known App Clutter (outside TCC-protected Containers / Mobile Documents)
             (
                 id: "vmware-fusion-vms",
                 title: "VMware Fusion Virtual Machines",
@@ -1252,9 +1334,9 @@ final class SystemScanner: ObservableObject {
         var coveredPaths = Set<String>()
         for c in candidates {
             coveredPaths.insert(URL(fileURLWithPath: c.path).standardized.path)
-            let bytes = directorySizeBytes(c.path)
-            // Show Trash even if small (> 100 KB), and other items if > 250 KB
-            let minBytes: Int64 = (c.category == .trashBins || c.id == "mail-downloads") ? 100_000 : 500_000
+            let bytes = fastDirectorySizeBytes(c.path, maxEntries: 50_000, maxDepth: 8)
+            // Show Trash even if small (> 100 KB), and other items if > 500 KB
+            let minBytes: Int64 = (c.category == .trashBins) ? 100_000 : 500_000
             if bytes >= minBytes {
                 list.append(CleanupRecommendation(
                     id: c.id,
@@ -1279,7 +1361,7 @@ final class SystemScanner: ObservableObject {
                 let fullPath = URL(fileURLWithPath: "\(userCachesDir)/\(entry)").standardized.path
                 if coveredPaths.contains(fullPath) { continue }
                 coveredPaths.insert(fullPath)
-                let bytes = directorySizeBytes(fullPath)
+                let bytes = fastDirectorySizeBytes(fullPath, maxEntries: 25_000, maxDepth: 6)
                 if bytes >= 5_000_000 {
                     list.append(CleanupRecommendation(
                         id: "dyn-cache-\(entry.lowercased())",
@@ -1297,14 +1379,14 @@ final class SystemScanner: ObservableObject {
             }
         }
 
-        // Dynamically scan ~/.cache for large CLI/AI/compiler caches >= 25 MB (e.g., codex-runtimes, clang, outlines)
+        // Dynamically scan ~/.cache with bounded depth & fast enumerator for large CLI/AI/compiler caches >= 25 MB
         let dotCacheDir = "\(homeDir)/.cache"
         if let dotEntries = try? FileManager.default.contentsOfDirectory(atPath: dotCacheDir) {
             for entry in dotEntries where !entry.hasPrefix(".") {
                 let fullPath = URL(fileURLWithPath: "\(dotCacheDir)/\(entry)").standardized.path
                 if coveredPaths.contains(fullPath) { continue }
                 coveredPaths.insert(fullPath)
-                let bytes = directorySizeBytes(fullPath)
+                let bytes = fastDirectorySizeBytes(fullPath, maxEntries: 15_000, maxDepth: 6)
                 if bytes >= 25_000_000 {
                     let lower = entry.lowercased()
                     let isAI = lower.contains("codex") || lower.contains("huggingface") || lower.contains("outlines") || lower.contains("ollama") || lower.contains("lmstudio") || lower.contains("torch") || lower.contains("whisper")
@@ -1326,29 +1408,64 @@ final class SystemScanner: ObservableObject {
             }
         }
 
-        // Dynamically audit oversized App Support & Sandboxed Containers (>= 250 MB) for Reveal-in-Finder awareness
-        let largeContainerParents: [(dir: String, label: String)] = [
-            ("\(homeDir)/Library/Application Support", "Application Support"),
-            ("\(homeDir)/Library/Containers", "Sandboxed App Container")
+        return list.sorted { $0.sizeBytes > $1.sizeBytes }
+    }
+
+    /// Explicit opt-in scan for heavy ~/Library/Mobile Documents, ~/Library/Application Support/*,
+    /// and non-Apple ~/Library/Containers/* (>= 250 MB). Never runs automatically on app launch.
+    nonisolated static func collectHeavyStorageRecommendations(
+        homeDir: String,
+        excludingPaths: Set<String>
+    ) -> [CleanupRecommendation] {
+        var list: [CleanupRecommendation] = []
+        var covered = excludingPaths
+
+        let icloudPath = URL(fileURLWithPath: "\(homeDir)/Library/Mobile Documents").standardized.path
+        covered.insert(icloudPath)
+        let icloudBytes = directorySizeBytes(icloudPath)
+        if icloudBytes >= 250_000_000 {
+            list.append(CleanupRecommendation(
+                id: "icloud-drive-cache",
+                title: "iCloud Drive Local Cache (Mobile Documents)",
+                subtitle: "~/Library/Mobile Documents",
+                explanation: "Locally downloaded iCloud Drive files. Use 'Remove Download' in Finder rather than deleting files here.",
+                path: icloudPath,
+                sizeBytes: icloudBytes,
+                category: .appStorage,
+                safety: .caution,
+                actionType: .revealOnly,
+                isSelected: false
+            ))
+        }
+
+        let largeContainerParents: [(dir: String, label: String, isContainer: Bool)] = [
+            ("\(homeDir)/Library/Application Support", "Application Support", false),
+            ("\(homeDir)/Library/Containers", "Sandboxed App Container", true)
         ]
+
         for target in largeContainerParents {
             guard let entries = try? FileManager.default.contentsOfDirectory(atPath: target.dir) else { continue }
             for entry in entries where !entry.hasPrefix(".") {
                 if entry == "MacCare" || entry == "com.chip.maccare" { continue }
+                if entry.hasPrefix("com.apple.") { continue }
+
                 let fullPath = URL(fileURLWithPath: "\(target.dir)/\(entry)").standardized.path
-                if coveredPaths.contains(fullPath) { continue }
-                if coveredPaths.contains(where: { $0.hasPrefix(fullPath + "/") }) { continue }
+                if covered.contains(fullPath) { continue }
+                if covered.contains(where: { $0.hasPrefix(fullPath + "/") }) { continue }
+
+                var resolvedName = entry
+                if target.isContainer {
+                    let metaPath = "\(fullPath)/.com.apple.containermanagerd.metadata.plist"
+                    if let meta = NSDictionary(contentsOfFile: metaPath),
+                       let mcId = meta["MCMMetadataIdentifier"] as? String,
+                       !mcId.isEmpty {
+                        if mcId.hasPrefix("com.apple.") { continue }
+                        resolvedName = mcId
+                    }
+                }
+
                 let bytes = directorySizeBytes(fullPath)
                 if bytes >= 250_000_000 {
-                    var resolvedName = entry
-                    if target.dir.hasSuffix("/Containers") {
-                        let metaPath = "\(fullPath)/.com.apple.containermanagerd.metadata.plist"
-                        if let meta = NSDictionary(contentsOfFile: metaPath),
-                           let mcId = meta["MCMMetadataIdentifier"] as? String,
-                           !mcId.isEmpty {
-                            resolvedName = mcId
-                        }
-                    }
                     list.append(CleanupRecommendation(
                         id: "dyn-appstore-\(resolvedName.lowercased())-\(entry.prefix(8))",
                         title: "Large \(target.label): \(resolvedName)",
@@ -1366,6 +1483,42 @@ final class SystemScanner: ObservableObject {
         }
 
         return list.sorted { $0.sizeBytes > $1.sizeBytes }
+    }
+
+    nonisolated static func fastDirectorySizeBytes(
+        _ path: String,
+        maxEntries: Int = 50_000,
+        maxDepth: Int? = nil
+    ) -> Int64 {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: path, isDirectory: &isDir) else { return 0 }
+        let rootURL = URL(fileURLWithPath: path)
+        if !isDir.boolValue {
+            let vals = try? rootURL.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .fileSizeKey])
+            return Int64(vals?.totalFileAllocatedSize ?? vals?.fileAllocatedSize ?? vals?.fileSize ?? 0)
+        }
+
+        guard let enumerator = fm.enumerator(
+            at: rootURL,
+            includingPropertiesForKeys: [.isRegularFileKey, .totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .fileSizeKey],
+            options: []
+        ) else { return 0 }
+
+        var total: Int64 = 0
+        var visited = 0
+        while let itemURL = enumerator.nextObject() as? URL {
+            visited += 1
+            if visited > maxEntries { break }
+            if let vals = try? itemURL.resourceValues(forKeys: [.isRegularFileKey, .totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .fileSizeKey]),
+               vals.isRegularFile == true {
+                total += Int64(vals.totalFileAllocatedSize ?? vals.fileAllocatedSize ?? vals.fileSize ?? 0)
+            }
+            if let maxDepth = maxDepth, enumerator.level >= maxDepth {
+                enumerator.skipDescendants()
+            }
+        }
+        return total
     }
 
     nonisolated static func directorySizeBytes(_ path: String) -> Int64 {

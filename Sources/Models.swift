@@ -261,9 +261,10 @@ struct ProcessSummary: Identifiable, Codable, Hashable {
     let memPercent: String
     let rssMB: Double
     let cpuTime: String
+    var isGUIApp: Bool = false
 
     enum CodingKeys: String, CodingKey {
-        case pid, name, cpuPercent, memPercent, rssMB, cpuTime
+        case pid, name, cpuPercent, memPercent, rssMB, cpuTime, isGUIApp
     }
 
     init(
@@ -272,7 +273,8 @@ struct ProcessSummary: Identifiable, Codable, Hashable {
         cpuPercent: String,
         memPercent: String,
         rssMB: Double = 0,
-        cpuTime: String = ""
+        cpuTime: String = "",
+        isGUIApp: Bool = false
     ) {
         self.pid = pid
         self.name = name
@@ -280,6 +282,7 @@ struct ProcessSummary: Identifiable, Codable, Hashable {
         self.memPercent = memPercent
         self.rssMB = rssMB
         self.cpuTime = cpuTime
+        self.isGUIApp = isGUIApp
     }
 
     init(from decoder: Decoder) throws {
@@ -290,6 +293,7 @@ struct ProcessSummary: Identifiable, Codable, Hashable {
         memPercent = try c.decode(String.self, forKey: .memPercent)
         rssMB = try c.decodeIfPresent(Double.self, forKey: .rssMB) ?? 0
         cpuTime = try c.decodeIfPresent(String.self, forKey: .cpuTime) ?? ""
+        isGUIApp = try c.decodeIfPresent(Bool.self, forKey: .isGUIApp) ?? false
     }
 }
 

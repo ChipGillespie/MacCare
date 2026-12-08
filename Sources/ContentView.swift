@@ -271,6 +271,9 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .macCareOpenHelp)) { _ in
             showHelpSheet = true
         }
+        .onChange(of: menuBarMonitorEnabled) { _, newValue in
+            AppRuntimeState.shared.menuBarMonitor.setEnabled(newValue)
+        }
         .sheet(isPresented: $showHelpSheet) {
             helpGuideSheet()
         }
@@ -809,7 +812,7 @@ struct ContentView: View {
                         : report.metrics.topCPUProcesses
 
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                        ForEach(displayedProcs) { proc in
+                        ForEach(Array(displayedProcs.enumerated()), id: \.offset) { _, proc in
                             HStack(spacing: 8) {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(proc.name)
@@ -829,7 +832,7 @@ struct ContentView: View {
                                 Spacer(minLength: 2)
                                 if overviewProcessMode == 0,
                                    proc.pid > 0,
-                                   NSRunningApplication(processIdentifier: proc.pid)?.activationPolicy == .regular {
+                                   proc.isGUIApp {
                                     Button("Quit") {
                                         _ = scanner.terminateRunningApp(pid: proc.pid)
                                     }
@@ -891,6 +894,35 @@ struct ContentView: View {
                     .tint(.teal)
                     .disabled(scanner.isScanning)
                 }
+            }
+
+            GroupBox {
+                HStack(spacing: 12) {
+                    Image(systemName: "externaldrive.badge.plus")
+                        .font(.title3)
+                        .foregroundStyle(.teal)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Optional Deep App Storage Audit")
+                            .font(.subheadline.bold())
+                        Text("On-demand scan of ~/Library/Application Support, non-Apple Containers, and iCloud Mobile Documents (>= 250 MB). Skips Apple system containers to avoid TCC prompts; you can also browse any folder in Space Lens.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        Task { await scanner.scanHeavyAppContainersAndSupport() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if scanner.isScanningHeavyStorage {
+                                ProgressView().controlSize(.small)
+                            }
+                            Text(scanner.isScanningHeavyStorage ? "Scanning Containers..." : "Scan Large App Containers & Support...")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(scanner.isScanning || scanner.isScanningHeavyStorage)
+                }
+                .padding(8)
             }
 
             ForEach(RecommendationCategory.allCases, id: \.self) { category in

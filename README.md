@@ -1,4 +1,4 @@
-# MacCare 2.6 — Native macOS System Health, Cleanup, Uninstaller & Malware Suite
+# MacCare 2.6.1 — Native macOS System Health, Cleanup, Uninstaller & Malware Suite
 
 **MacCare** is a lightweight (~2.7 MB), 100% native SwiftUI macOS utility.
 
@@ -10,7 +10,14 @@ It performs **read-only diagnostics first**, dynamically adapts to the Mac hardw
 
 ---
 
-## What's New in 2.6
+## What's New in 2.6.1
+
+- **Fixed v2.6 Startup Hang & Memory Leak (`MacCareApp.swift`):** Replaced SwiftUI's `MenuBarExtra(isInserted:)` scene (which triggered an infinite `AppGraph` / `NSStatusBarButton` layout loop on macOS `27.2.1`) with an AppKit `NSStatusBar.system.statusItem` + lazy `NSPopover` controller (`MenuBarMonitorController`) outside `App.body`.
+- **Thread-Safe App & Architecture Inspection (`SystemScanner.swift`, `Models.swift`, `ContentView.swift`):** Moved `NSWorkspace.shared.runningApplications` snapshotting to `@MainActor` before `Task.detached`, replaced off-thread `Bundle(path:)` calls with direct `Info.plist` + Mach-O header parsing (`machOArchitectures`), added `ProcessSummary.isGUIApp` to remove inline AppKit calls from `View.body`, and made `overviewSection` `ForEach` IDs legacy-safe.
+- **Fast, TCC-Safe Startup Scan & Async `MalwareScanner.init()` (`SystemScanner.swift`, `MalwareScanner.swift`, `ContentView.swift`):** Removed automatic startup `du -sk` over `~/Library/Mobile Documents`, `~/Library/Containers/*`, and `~/Library/Application Support/*`; added bounded `fastDirectorySizeBytes` for startup caches; added an opt-in **"Scan Large App Containers & Support..."** button (excluding `com.apple.*` containers); and moved `MalwareScanner.init()` rule/version checks into `Task.detached`.
+- **Expanded Verification (`89/89` unit test checks):** Added tests in `CoreLogicTests.swift` for `ProcessSummary.isGUIApp` decoding, Mach-O architecture inspection, and startup/Apple-container exclusions.
+
+### Earlier Highlights (2.6)
 
 - **7 High-Severity Stability, Safety & Security Fixes:**
   - **Safer App Uninstaller (`AppUninstaller.swift`):** Strict boundary-delimited matching with generic/short-name guardrails prevents false-positive matches on unrelated apps/daemons, and a `scanGeneration` race guard ensures rapid switching never uninstalls the wrong app.
@@ -94,8 +101,8 @@ See [Releases](https://github.com/ChipGillespie/MacCare/releases) for full versi
 ## Install (DMG Installer or Build from Source)
 
 ### Option A — Quick Install via `.dmg` (No Compiler Required)
-1. Download **`MacCare-v2.6.dmg`** from the [**Latest GitHub Release**](https://github.com/ChipGillespie/MacCare/releases/latest).
-2. Double-click `MacCare-v2.6.dmg` and drag **`MacCare.app`** into **`Applications`**.
+1. Download **`MacCare-v2.6.1.dmg`** from the [**Latest GitHub Release**](https://github.com/ChipGillespie/MacCare/releases/latest).
+2. Double-click `MacCare-v2.6.1.dmg` and drag **`MacCare.app`** into **`Applications`**.
 3. On first launch on a new Mac, run `xattr -cr /Applications/MacCare.app` (or right-click `MacCare.app` → **Open**) so macOS Gatekeeper allows the bundle.
 
 ### Option B — Build from Source in 10 Seconds

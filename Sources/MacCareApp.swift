@@ -17,20 +17,125 @@ extension Notification.Name {
     static let macCareOpenHelp = Notification.Name("MacCareOpenHelp")
 }
 
-struct MacCareGUIApp: App {
-    @StateObject private var sharedScanner = SystemScanner()
-    @StateObject private var sharedScreenCleaner = ScreenCleanerManager()
-    @AppStorage("com.chip.maccare.menuBarMonitorEnabled") private var menuBarMonitorEnabled: Bool = false
+@MainActor
+final class AppRuntimeState {
+    static let shared = AppRuntimeState()
 
+    let scanner = SystemScanner()
+    let screenCleaner = ScreenCleanerManager()
+    let menuBarMonitor: MenuBarMonitorController
+
+    private init() {
+        self.menuBarMonitor = MenuBarMonitorController(scanner: scanner, screenCleaner: screenCleaner)
+        self.menuBarMonitor.syncWithPreference()
+    }
+}
+
+/// Pure AppKit opt-in Menu Bar monitor (`NSStatusBar` + `NSPopover`) so SwiftUI's `MenuBarExtra` / `AppGraph`
+/// never enters a runloop layout invalidation cycle when background scanner telemetry updates.
+@MainActor
+final class MenuBarMonitorController: NSObject, NSPopoverDelegate {
+    static let preferenceKey = "com.chip.maccare.menuBarMonitorEnabled"
+
+    private let scanner: SystemScanner
+    private let screenCleaner: ScreenCleanerManager
+    private var statusItem: NSStatusItem?
+    private var popover: NSPopover?
+    private var defaultsObserver: NSObjectProtocol?
+
+    init(scanner: SystemScanner, screenCleaner: ScreenCleanerManager) {
+        self.scanner = scanner
+        self.screenCleaner = screenCleaner
+        super.init()
+        self.defaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: UserDefaults.standard,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncWithPreference()
+            }
+        }
+    }
+
+    deinit {
+        if let observer = defaultsObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    func syncWithPreference() {
+        let enabled = UserDefaults.standard.bool(forKey: Self.preferenceKey)
+        setEnabled(enabled)
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        if enabled {
+            guard statusItem == nil else { return }
+            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+            if let button = item.button {
+                let image = NSImage(systemSymbolName: "laptopcomputer", accessibilityDescription: "MacCare Air Monitor")
+                image?.isTemplate = true
+                button.image = image
+                button.toolTip = "MacCare Air Monitor"
+                button.target = self
+                button.action = #selector(togglePopover(_:))
+            }
+            self.statusItem = item
+        } else {
+            if let pop = popover {
+                pop.performClose(nil)
+                pop.contentViewController = nil
+                self.popover = nil
+            }
+            if let item = statusItem {
+                NSStatusBar.system.removeStatusItem(item)
+                self.statusItem = nil
+            }
+        }
+    }
+
+    @objc private func togglePopover(_ sender: Any?) {
+        guard let button = statusItem?.button else { return }
+        if let pop = popover, pop.isShown {
+            pop.performClose(sender)
+            return
+        }
+
+        let pop = NSPopover()
+        pop.behavior = .transient
+        pop.animates = true
+        pop.delegate = self
+
+        let hosting = NSHostingController(
+            rootView: MacCareMenuBarView(scanner: scanner, screenCleaner: screenCleaner)
+        )
+        hosting.sizingOptions = .preferredContentSize
+        pop.contentViewController = hosting
+        self.popover = pop
+        pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        popover?.contentViewController = nil
+        popover = nil
+    }
+}
+
+struct MacCareGUIApp: App {
     init() {
         NSApplication.shared.setActivationPolicy(.regular)
         NSApplication.shared.activate(ignoringOtherApps: true)
+        _ = AppRuntimeState.shared
     }
 
     var body: some Scene {
         WindowGroup("MacCare — macOS System Health, Cleanup & Security") {
-            ContentView(scanner: sharedScanner, screenCleaner: sharedScreenCleaner)
-                .frame(minWidth: 940, minHeight: 620)
+            ContentView(
+                scanner: AppRuntimeState.shared.scanner,
+                screenCleaner: AppRuntimeState.shared.screenCleaner
+            )
+            .frame(minWidth: 940, minHeight: 620)
         }
         .windowResizability(.contentMinSize)
         .commands {
@@ -55,11 +160,6 @@ struct MacCareGUIApp: App {
                 }
             }
         }
-
-        MenuBarExtra("MacCare", systemImage: "laptopcomputer", isInserted: $menuBarMonitorEnabled) {
-            MacCareMenuBarView(scanner: sharedScanner, screenCleaner: sharedScreenCleaner)
-        }
-        .menuBarExtraStyle(.window)
     }
 }
 

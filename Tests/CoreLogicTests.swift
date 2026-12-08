@@ -114,6 +114,32 @@ enum CoreLogicTests {
         let decodedStartup = try? JSONDecoder().decode(StartupItem.self, from: legacyStartupJSON)
         expect(decodedStartup?.isRunning == nil && decodedStartup?.isKeepAlive == false, "legacy StartupItem JSON should decode cleanly with default fields")
 
+        let legacyProcJSON = #"{"name":"Safari","cpuPercent":"1.2%","memPercent":"4.5%"}"#.data(using: .utf8)!
+        let decodedProc = try? JSONDecoder().decode(ProcessSummary.self, from: legacyProcJSON)
+        expect(decodedProc?.pid == 0 && decodedProc?.isGUIApp == false, "legacy ProcessSummary JSON should decode with pid=0 and isGUIApp=false")
+
+        let modernProcJSON = #"{"pid":4242,"name":"Xcode","cpuPercent":"12.0%","memPercent":"8.1%","rssMB":512.0,"cpuTime":"01:02","isGUIApp":true}"#.data(using: .utf8)!
+        let decodedModernProc = try? JSONDecoder().decode(ProcessSummary.self, from: modernProcJSON)
+        expect(decodedModernProc?.pid == 4242 && decodedModernProc?.isGUIApp == true, "ProcessSummary JSON with isGUIApp=true should decode cleanly")
+
+        // 6. Thread-safe Mach-O architecture inspection
+        print("• SystemScanner Mach-O architecture inspection")
+        let lsArchs = SystemScanner.machOArchitectures(at: "/bin/ls")
+        expect(lsArchs.hasArm64 == true, "/bin/ls should report arm64 slice")
+        let missingArchs = SystemScanner.machOArchitectures(at: "/nonexistent/binary/path")
+        expect(missingArchs.hasArm64 == false && missingArchs.hasX86 == false, "missing binary should report no architectures")
+
+        // 7. Startup recommendation exclusions & Apple container TCC safety
+        print("• Startup collectRecommendations & heavy container exclusions")
+        let fakeHome = FileManager.default.temporaryDirectory.appendingPathComponent("MacCareTest-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: fakeHome) }
+        try? FileManager.default.createDirectory(atPath: "\(fakeHome)/Library/Containers/com.apple.Safari", withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(atPath: "\(fakeHome)/Library/Mobile Documents", withIntermediateDirectories: true)
+        let startupRecs = SystemScanner.collectRecommendations(homeDir: fakeHome)
+        expect(!startupRecs.contains(where: { $0.id == "icloud-drive-cache" || $0.id.hasPrefix("dyn-appstore-") }), "startup collectRecommendations must not auto-scan Mobile Documents, Containers, or Application Support")
+        let heavyRecs = SystemScanner.collectHeavyStorageRecommendations(homeDir: fakeHome, excludingPaths: [])
+        expect(!heavyRecs.contains(where: { $0.path.contains("com.apple.Safari") }), "heavy storage scan must exclude com.apple.* containers")
+
         print("\n\(checks - failures)/\(checks) checks passed")
         if failures > 0 {
             exit(1)
