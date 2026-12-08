@@ -127,6 +127,29 @@ enum TouchIDManagerTests {
         expect(resCancel.success == false, "success should be false")
         expect(resCancel.canceled == true, "canceled should be true")
 
+        // 11. Test sudo -> AppleScript fallback classification
+        print("• Sudo authentication fallback detection")
+        expect(
+            TouchIDManager.shouldFallbackToAppleScript(sudoExitCode: 0, sudoOutput: "password is required") == false,
+            "exit code 0 should never fall back to AppleScript"
+        )
+        expect(
+            TouchIDManager.shouldFallbackToAppleScript(sudoExitCode: 1, sudoOutput: "sudo: a password is required") == true,
+            "sudo password required should fall back to AppleScript"
+        )
+        expect(
+            TouchIDManager.shouldFallbackToAppleScript(sudoExitCode: 1, sudoOutput: "sudo: no tty present and no askpass program specified") == true,
+            "no tty/askpass should fall back to AppleScript"
+        )
+        expect(
+            TouchIDManager.shouldFallbackToAppleScript(sudoExitCode: 1, sudoOutput: "Sorry, try again.") == true,
+            "sudo retry message should fall back to AppleScript"
+        )
+        expect(
+            TouchIDManager.shouldFallbackToAppleScript(sudoExitCode: 1, sudoOutput: "tmutil: Operation not permitted") == false,
+            "target command error after auth should not trigger AppleScript fallback"
+        )
+
         print("\n\(checks - failures)/\(checks) checks passed")
         if failures > 0 {
             exit(1)

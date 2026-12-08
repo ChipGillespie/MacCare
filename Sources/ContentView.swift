@@ -61,15 +61,17 @@ enum NavigationTab: String, CaseIterable, Identifiable {
 }
 
 struct ContentView: View {
-    @StateObject private var scanner = SystemScanner()
+    @ObservedObject var scanner: SystemScanner
     @StateObject private var uninstaller = AppUninstaller()
     @StateObject private var fileHunter = FileHunter()
     @StateObject private var appUpdater = AppUpdater()
     @StateObject private var malwareScanner = MalwareScanner()
     @StateObject private var spaceLens = SpaceLensScanner()
     @StateObject private var networkPrivacy = NetworkPrivacyMonitor()
-    @StateObject private var screenCleaner = ScreenCleanerManager()
+    @ObservedObject var screenCleaner: ScreenCleanerManager
     @StateObject private var touchID = TouchIDManager.shared
+
+    @AppStorage("com.chip.maccare.menuBarMonitorEnabled") private var menuBarMonitorEnabled: Bool = false
 
     @State private var selectedTab: NavigationTab = .overview
     @State private var itemPendingConfirmation: CleanupRecommendation?
@@ -80,6 +82,7 @@ struct ContentView: View {
     @State private var appSearchText: String = ""
     @State private var fileHunterMode: Int = 0 // 0 = Large Files, 1 = Duplicates
     @State private var networkPrivacyMode: Int = 0 // 0 = Network & Ports, 1 = Privacy & App Permissions
+    @State private var overviewProcessMode: Int = 0 // 0 = Top RAM, 1 = Top CPU / Energy
     @State private var networkSearchText: String = ""
     @State private var selectedPrivacyFilter: PrivacyCapability? = nil
     @State private var showHelpSheet: Bool = false
@@ -530,8 +533,17 @@ struct ContentView: View {
                         HStack {
                             Label("Storage Health", systemImage: "internaldrive.fill")
                                 .font(.headline)
-                                .foregroundStyle(.teal)
+                                .foregroundStyle(report.metrics.isLowSSDHeadroom ? .orange : .teal)
                             Spacer()
+                            if report.metrics.isLowSSDHeadroom {
+                                Text("Low Headroom")
+                                    .font(.caption2.bold())
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange.opacity(0.18))
+                                    .foregroundStyle(.orange)
+                                    .clipShape(Capsule())
+                            }
                             let availBytes = report.metrics.diskAvailableWithPurgeableBytes > 0
                                 ? report.metrics.diskAvailableWithPurgeableBytes
                                 : report.metrics.diskFreeBytes
@@ -544,7 +556,7 @@ struct ContentView: View {
                             Text("Strict Free: \(ByteCountFormatter.string(fromByteCount: report.metrics.diskFreeBytes, countStyle: .file))")
                             Spacer()
                             if report.metrics.diskPurgeableBytes > 0 {
-                                Text("Purgeable: \(ByteCountFormatter.string(fromByteCount: report.metrics.diskPurgeableBytes, countStyle: .file)) (\(report.metrics.localSnapshotCount) snapshots)")
+                                Text("Purgeable: \(ByteCountFormatter.string(fromByteCount: report.metrics.diskPurgeableBytes, countStyle: .file)) (\(report.metrics.localSnapshotCount) snaps)")
                                     .foregroundStyle(.orange)
                             }
                             Spacer()
@@ -552,6 +564,17 @@ struct ContentView: View {
                         }
                         .font(.caption)
                         .foregroundStyle(.secondary)
+
+                        if report.metrics.isLowSSDHeadroom && report.metrics.memorySwapUsedGB >= 1.5 {
+                            Text("Tip: Keeping ≥ 20 GB strict free SSD prevents APFS fragmentation & swap thrashing on Apple Silicon.")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        } else if let usedPct = report.metrics.ssdPercentageUsed {
+                            let tbStr = report.metrics.ssdDataUnitsWrittenTB.map { String(format: "%.1f TB written", $0) } ?? ""
+                            Text("NVMe SMART Wear: \(usedPct)% life used \(tbStr.isEmpty ? "" : "• \(tbStr)")")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     .padding(8)
                 }
@@ -559,19 +582,66 @@ struct ContentView: View {
                 // Battery Card
                 GroupBox {
                     VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Label("Battery Health", systemImage: "battery.100percent.bolt")
-                                .font(.headline)
-                                .foregroundStyle(.green)
-                            Spacer()
-                            Text("Condition: \(report.metrics.batteryCondition)")
-                                .font(.subheadline.bold())
-                                .foregroundStyle(.green)
-                        }
-                        HStack(spacing: 20) {
-                            metricPill(title: "Max Capacity", value: report.metrics.batteryMaxCapacity)
-                            metricPill(title: "Cycle Count", value: "\(report.metrics.batteryCycleCount)")
-                            metricPill(title: "Charge", value: "\(report.metrics.batteryChargePercent)%")
+                        if report.metrics.hasBattery {
+                            HStack {
+                                Label("Battery Health", systemImage: report.metrics.isCharging ? "battery.100percent.bolt" : "battery.100percent")
+                                    .font(.headline)
+                                    .foregroundStyle(report.metrics.batteryCondition == "Normal" ? .green : .orange)
+                                Spacer()
+                                if report.metrics.onACPower {
+                                    Text(report.metrics.isCharging ? "Charging" : "On AC")
+                                        .font(.caption2.bold())
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(Color.teal.opacity(0.15))
+                                        .foregroundStyle(.teal)
+                                        .clipShape(Capsule())
+                                }
+                                Text("Condition: \(report.metrics.batteryCondition)")
+                                    .font(.subheadline.bold())
+                                    .foregroundStyle(report.metrics.batteryCondition == "Normal" ? .green : .orange)
+                            }
+                            HStack(spacing: 16) {
+                                metricPill(title: "Max Capacity", value: report.metrics.batteryMaxCapacity)
+                                metricPill(title: "Cycles", value: "\(report.metrics.batteryCycleCount)")
+                                metricPill(title: "Charge", value: "\(report.metrics.batteryChargePercent)%")
+                                if let tempC = report.metrics.batteryTemperatureC {
+                                    metricPill(title: "Temp", value: String(format: "%.1f°C", tempC))
+                                }
+                            }
+                            HStack {
+                                if report.metrics.batteryRawMaxCapacityMah > 0 && report.metrics.batteryDesignCapacityMah > 0 {
+                                    Text("\(report.metrics.batteryRawMaxCapacityMah) / \(report.metrics.batteryDesignCapacityMah) mAh")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                if report.metrics.onACPower && report.metrics.batteryChargePercent >= 99 {
+                                    Text("• AC 100% dwell")
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                }
+                                Spacer()
+                                Button("Battery Settings →") {
+                                    if let url = URL(string: "x-apple.systempreferences:com.apple.Battery-Settings.extension") {
+                                        NSWorkspace.shared.open(url)
+                                    }
+                                }
+                                .buttonStyle(.link)
+                                .font(.caption)
+                            }
+                        } else {
+                            HStack {
+                                Label("Power Status", systemImage: "powerplug.fill")
+                                    .font(.headline)
+                                    .foregroundStyle(.teal)
+                                Spacer()
+                                Text("Desktop Mac")
+                                    .font(.subheadline.bold())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text("No internal battery detected on this Mac. AC power is active.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                     }
                     .padding(8)
@@ -632,27 +702,141 @@ struct ContentView: View {
                 }
             }
 
-            // Memory & Top CPU Processes
+            // Fanless Thermal, Power & Apple Silicon Audit Card
+            GroupBox {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Label("Fanless Thermal, Power & Apple Silicon Health", systemImage: "thermometer.medium")
+                            .font(.headline)
+                            .foregroundStyle(report.metrics.thermalState == "Nominal" ? .teal : .orange)
+                        Spacer()
+                        Text("Thermal: \(report.metrics.thermalState)")
+                            .font(.caption.bold())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(report.metrics.thermalState == "Nominal" ? Color.green.opacity(0.15) : Color.orange.opacity(0.18))
+                            .foregroundStyle(report.metrics.thermalState == "Nominal" ? .green : .orange)
+                            .clipShape(Capsule())
+
+                        if report.metrics.lowPowerModeEnabled {
+                            Text("Low Power Mode ON")
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.yellow.opacity(0.2))
+                                .foregroundStyle(.orange)
+                                .clipShape(Capsule())
+                        }
+                    }
+
+                    HStack(spacing: 20) {
+                        let rosettaCount = report.metrics.rosettaRunningProcesses.count
+                        metricPill(
+                            title: "Rosetta 2 Active",
+                            value: rosettaCount == 0 ? "0 Intel Apps (All Native)" : "\(rosettaCount) Running (\(report.metrics.rosettaRunningProcesses.prefix(2).joined(separator: ", ")))"
+                        )
+                        metricPill(
+                            title: "/Applications Arch",
+                            value: "\(report.metrics.universalAppsCount) Universal • \(report.metrics.intelOnlyAppsCount) Intel-Only"
+                        )
+                        if let tcpKeep = report.metrics.tcpKeepAliveOnBattery {
+                            metricPill(
+                                title: "Battery Sleep Drain (tcpkeepalive)",
+                                value: tcpKeep ? "Enabled (1)" : "Disabled (0)"
+                            )
+                        }
+                        metricPill(
+                            title: "Sleep Assertions",
+                            value: report.metrics.sleepPreventingAssertions.isEmpty ? "None" : "\(report.metrics.sleepPreventingAssertions.count) Active"
+                        )
+                    }
+
+                    if !report.metrics.sleepPreventingAssertions.isEmpty {
+                        Text("Processes preventing sleep: \(report.metrics.sleepPreventingAssertions.joined(separator: ", "))")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(8)
+            }
+
+            // Memory, Swap & Top RAM / CPU Processes
             GroupBox {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        Label("Memory & Active Processes", systemImage: "memorychip")
+                        Label("Unified Memory, Swap & Active Processes", systemImage: "memorychip")
                             .font(.headline)
+                        Text("Pressure: \(report.metrics.memoryPressureLevel)")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(report.metrics.memoryPressureLevel == "Normal" ? Color.green.opacity(0.15) : Color.orange.opacity(0.2))
+                            .foregroundStyle(report.metrics.memoryPressureLevel == "Normal" ? .green : .orange)
+                            .clipShape(Capsule())
+
                         Spacer()
-                        Text(String(format: "Active + Wired: %.1f GB / %d GB (Compressed: %.1f GB)", report.metrics.memoryActiveGB, report.metrics.memoryTotalGB, report.metrics.memoryCompressedGB))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+
+                        Picker("", selection: $overviewProcessMode) {
+                            Text("Top RAM").tag(0)
+                            Text("Top CPU / Energy").tag(1)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 210)
                     }
+
+                    HStack {
+                        Text(String(
+                            format: "Active + Wired: %.1f GB / %d GB • Compressed: %.2f GB • Swap Used: %.2f / %.2f GB",
+                            report.metrics.memoryActiveGB,
+                            report.metrics.memoryTotalGB,
+                            report.metrics.memoryCompressedGB,
+                            report.metrics.memorySwapUsedGB,
+                            report.metrics.memorySwapTotalGB
+                        ))
+                        if report.metrics.memorySwapoutsDelta > 0 {
+                            Text("(+\(report.metrics.memorySwapoutsDelta) swapouts since last scan)")
+                                .foregroundStyle(.orange)
+                        }
+                        Spacer()
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
                     Divider()
-                    HStack(spacing: 16) {
-                        ForEach(report.metrics.topCPUProcesses) { proc in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(proc.name)
-                                    .font(.caption.bold())
-                                    .lineLimit(1)
-                                Text("CPU: \(proc.cpuPercent) • RAM: \(proc.memPercent)")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+
+                    let displayedProcs = overviewProcessMode == 0 && !report.metrics.topMemoryProcesses.isEmpty
+                        ? report.metrics.topMemoryProcesses
+                        : report.metrics.topCPUProcesses
+
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                        ForEach(displayedProcs) { proc in
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(proc.name)
+                                        .font(.caption.bold())
+                                        .lineLimit(1)
+                                    if overviewProcessMode == 0 {
+                                        Text(String(format: "RAM: %.0f MB (%@) • CPU: %@", proc.rssMB, proc.memPercent, proc.cpuPercent))
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    } else {
+                                        let timeSuffix = proc.cpuTime.isEmpty ? "" : " • Time: \(proc.cpuTime)"
+                                        Text("CPU: \(proc.cpuPercent)\(timeSuffix) • RAM: \(proc.memPercent)")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer(minLength: 2)
+                                if overviewProcessMode == 0,
+                                   proc.pid > 0,
+                                   NSRunningApplication(processIdentifier: proc.pid)?.activationPolicy == .regular {
+                                    Button("Quit") {
+                                        _ = scanner.terminateRunningApp(pid: proc.pid)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                    .help("Politely quit this app to free Unified Memory")
+                                }
                             }
                             .padding(8)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1390,6 +1574,29 @@ struct ContentView: View {
                 }
             }
 
+            // macOS & XProtect System Update Status Card
+            GroupBox {
+                HStack(spacing: 12) {
+                    Image(systemName: appUpdater.pendingMacOSUpdates.isEmpty ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                        .font(.title2)
+                        .foregroundStyle(appUpdater.pendingMacOSUpdates.isEmpty ? .green : .orange)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("macOS System & Security Updates")
+                            .font(.headline)
+                        Text(appUpdater.macOSUpdateStatus)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Open Software Update Settings →") {
+                        appUpdater.openSoftwareUpdateSettings()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .padding(8)
+            }
+
             if appUpdater.isChecking {
                 VStack(spacing: 12) {
                     ProgressView()
@@ -1674,8 +1881,28 @@ struct ContentView: View {
             Image(systemName: item.isKnownTrusted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                 .foregroundStyle(item.isKnownTrusted ? .green : .orange)
             VStack(alignment: .leading, spacing: 2) {
-                Text(item.name)
-                    .font(.subheadline.bold())
+                HStack(spacing: 6) {
+                    Text(item.name)
+                        .font(.subheadline.bold())
+                    if let isRunning = item.isRunning {
+                        Text(isRunning ? "Running" : "Stopped")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(isRunning ? Color.teal.opacity(0.15) : Color.secondary.opacity(0.15))
+                            .foregroundStyle(isRunning ? .teal : .secondary)
+                            .clipShape(Capsule())
+                    }
+                    if item.isKeepAlive {
+                        Text("KeepAlive")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.orange.opacity(0.15))
+                            .foregroundStyle(.orange)
+                            .clipShape(Capsule())
+                    }
+                }
                 Text("\(item.scope) • Vendor: \(item.vendor) • \(item.modifiedDate)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1729,15 +1956,15 @@ struct ContentView: View {
     @ViewBuilder
     private func scheduleSection() -> some View {
         VStack(alignment: .leading, spacing: 20) {
-            Text("Weekly Background Schedule & Notifications")
+            Text("Background Health Schedule, Smart Alerts & Menu Bar Monitor")
                 .font(.title2.bold())
-            Text("MacCare uses a native macOS LaunchAgent so zero background memory is used during the week. At your scheduled time, it runs quietly, shows a notification when the scan starts, and notifies you when it finishes.")
+            Text("MacCare uses a native macOS LaunchAgent so zero background memory is used between runs. At your scheduled time, it runs quietly, evaluates MacBook Air health thresholds (Low SSD < 20 GB, Swap ≥ 2 GB, Thermal throttling, Battery), and notifies you.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 
             GroupBox {
                 VStack(alignment: .leading, spacing: 16) {
-                    Toggle("Enable Weekly Background Health & Storage Scan", isOn: Binding(
+                    Toggle("Enable Scheduled Background Health & Storage Scan", isOn: Binding(
                         get: { scanner.schedule.isEnabled },
                         set: { newVal in
                             var updated = scanner.schedule
@@ -1749,20 +1976,36 @@ struct ContentView: View {
 
                     Divider()
 
-                    HStack(spacing: 24) {
-                        Picker("Day of Week:", selection: Binding(
-                            get: { scanner.schedule.weekday },
-                            set: { newDay in
+                    HStack(spacing: 20) {
+                        Picker("Cadence:", selection: Binding(
+                            get: { scanner.schedule.frequency },
+                            set: { newFreq in
                                 var updated = scanner.schedule
-                                updated.weekday = newDay
+                                updated.frequency = newFreq
                                 scanner.updateSchedule(updated)
                             }
                         )) {
-                            ForEach(ScheduleConfig.weekdays, id: \.0) { day in
-                                Text(day.1).tag(day.0)
+                            ForEach(ScheduleConfig.ScheduleFrequency.allCases, id: \.self) { freq in
+                                Text(freq.rawValue).tag(freq)
                             }
                         }
-                        .frame(width: 220)
+                        .frame(width: 190)
+
+                        if scanner.schedule.frequency == .weekly {
+                            Picker("Day of Week:", selection: Binding(
+                                get: { scanner.schedule.weekday },
+                                set: { newDay in
+                                    var updated = scanner.schedule
+                                    updated.weekday = newDay
+                                    scanner.updateSchedule(updated)
+                                }
+                            )) {
+                                ForEach(ScheduleConfig.weekdays, id: \.0) { day in
+                                    Text(day.1).tag(day.0)
+                                }
+                            }
+                            .frame(width: 210)
+                        }
 
                         Picker("Hour:", selection: Binding(
                             get: { scanner.schedule.hour },
@@ -1803,6 +2046,17 @@ struct ContentView: View {
 
                     Text("LaunchAgent path: \(scanner.launchAgentPath)")
                         .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(12)
+            }
+
+            GroupBox {
+                VStack(alignment: .leading, spacing: 10) {
+                    Toggle("Enable Opt-In Lightweight Menu Bar Monitor", isOn: $menuBarMonitorEnabled)
+                        .font(.headline)
+                    Text("Adds a compact MacCare status icon to your macOS Menu Bar showing strict free SSD, Swap & Memory Pressure, Thermal state, Battery temp, and quick Screen Cleaner access (disabled by default to keep 0 MB idle footprint when MacCare is closed).")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 .padding(12)
@@ -2462,6 +2716,25 @@ struct ContentView: View {
                     .padding(8)
                 }
             } else {
+                if networkPrivacy.tccAccessLimited {
+                    GroupBox {
+                        HStack(spacing: 10) {
+                            Image(systemName: "lock.circle")
+                                .foregroundStyle(.orange)
+                            Text("Showing Info.plist privacy declarations across /Applications. Grant MacCare Full Disk Access in System Settings → Privacy & Security to also read live TCC.db permission grants.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Full Disk Access →") {
+                                networkPrivacy.openPrivacySettings(for: .fullDiskOrAdmin)
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                        }
+                        .padding(6)
+                    }
+                }
+
                 // Privacy Capability Filter Pills
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {

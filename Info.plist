@@ -19,11 +19,13 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.5</string>
+    <string>2.6</string>
     <key>CFBundleVersion</key>
-    <string>25</string>
+    <string>26</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>MacCare uses System Events to inspect and remove Login Items and display scheduled background scan notifications.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

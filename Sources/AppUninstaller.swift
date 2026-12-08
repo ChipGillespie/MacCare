@@ -19,6 +19,7 @@ final class AppUninstaller: ObservableObject {
     }
 
     private let homeDir = FileManager.default.homeDirectoryForCurrentUser.path
+    private var scanGeneration: UInt64 = 0
 
     func loadInstalledApps() async {
         guard !isScanningApps else { return }
@@ -70,7 +71,11 @@ final class AppUninstaller: ObservableObject {
     }
 
     func selectAndScan(app: InstalledAppInfo) async {
+        scanGeneration &+= 1
+        let generation = scanGeneration
         selectedApp = app
+        flatAssociatedFiles = []
+        associatedFiles = []
         isScanningDetails = true
         statusMessage = nil
         let home = homeDir
@@ -78,6 +83,10 @@ final class AppUninstaller: ObservableObject {
         let foundFiles = await Task.detached(priority: .userInitiated) { () -> [AssociatedAppFile] in
             Self.scanAssociatedFiles(for: app, homeDir: home)
         }.value
+
+        guard self.scanGeneration == generation, self.selectedApp?.appPath == app.appPath else {
+            return
+        }
 
         self.flatAssociatedFiles = foundFiles
         rebuildGroups()
@@ -142,51 +151,55 @@ final class AppUninstaller: ObservableObject {
             let fm = FileManager.default
             let uid = getuid()
 
-            // 1. Gracefully quit running app if active
-            let runningApps = NSWorkspace.shared.runningApplications.filter {
-                $0.bundleIdentifier == app.bundleId ||
-                ($0.bundleURL?.path.hasPrefix(app.appPath) ?? false)
-            }
-            for rApp in runningApps {
-                rApp.terminate()
-            }
-            try? await Task.sleep(nanoseconds: 600_000_000)
-            for rApp in runningApps where !rApp.isTerminated {
-                rApp.forceTerminate()
-            }
+            // 1. Gracefully quit running app and boot out embedded helpers only if removing the .app bundle
+            let removingAppBundle = selected.contains(where: { $0.kind == .appBundle })
+            if removingAppBundle {
+                let runningApps = NSWorkspace.shared.runningApplications.filter {
+                    $0.bundleIdentifier == app.bundleId ||
+                    ($0.bundleURL?.path.hasPrefix(app.appPath) ?? false)
+                }
+                for rApp in runningApps {
+                    rApp.terminate()
+                }
+                try? await Task.sleep(nanoseconds: 600_000_000)
+                for rApp in runningApps where !rApp.isTerminated {
+                    rApp.forceTerminate()
+                }
 
-            // 1.5. Boot out any embedded LoginItem / Helper bundles inside the .app before removing it
-            let embeddedDirs = [
-                "\(app.appPath)/Contents/Library/LoginItems",
-                "\(app.appPath)/Contents/Helpers"
-            ]
-            for eDir in embeddedDirs {
-                if let entries = try? fm.contentsOfDirectory(atPath: eDir) {
-                    for entry in entries where entry.hasSuffix(".app") {
-                        let helperPlist = "\(eDir)/\(entry)/Contents/Info.plist"
-                        if let dict = NSDictionary(contentsOfFile: helperPlist),
-                           let helperBundleId = dict["CFBundleIdentifier"] as? String,
-                           !helperBundleId.isEmpty {
-                            _ = SystemScanner.runShell("/bin/launchctl", args: ["bootout", "gui/\(uid)/\(helperBundleId)"])
+                // 1.5. Boot out any embedded LoginItem / Helper bundles inside the .app before removing it
+                let embeddedDirs = [
+                    "\(app.appPath)/Contents/Library/LoginItems",
+                    "\(app.appPath)/Contents/Helpers"
+                ]
+                for eDir in embeddedDirs {
+                    if let entries = try? fm.contentsOfDirectory(atPath: eDir) {
+                        for entry in entries where entry.hasSuffix(".app") {
+                            let helperPlist = "\(eDir)/\(entry)/Contents/Info.plist"
+                            if let dict = NSDictionary(contentsOfFile: helperPlist),
+                               let helperBundleId = dict["CFBundleIdentifier"] as? String,
+                               !helperBundleId.isEmpty {
+                                _ = SystemScanner.runShell("/bin/launchctl", args: ["bootout", "gui/\(uid)/\(helperBundleId)"])
+                            }
                         }
                     }
                 }
             }
 
-            // 1.6. Remove selected macOS Login Items (and any lingering login item pointing into app.appPath)
+            // 1.6. Remove selected macOS Login Items (and sweep lingering app login items only when removing the app or login item)
             let loginItemsSelected = selected.filter { $0.kind == .loginItem }
             for li in loginItemsSelected {
                 if let loginName = li.loginItemName, !loginName.isEmpty {
-                    let escapedName = loginName.replacingOccurrences(of: "\"", with: "\\\"")
+                    let escapedName = Self.escapeAppleScriptString(loginName)
                     let script = "tell application \"System Events\" to delete (every login item whose name is \"\(escapedName)\")"
                     _ = SystemScanner.runShell("/usr/bin/osascript", args: ["-e", script])
                 }
             }
-            // Also sweep any System Events login item whose path points inside app.appPath or matches app.name
-            let escapedAppPath = app.appPath.replacingOccurrences(of: "\"", with: "\\\"")
-            let escapedAppName = app.name.replacingOccurrences(of: "\"", with: "\\\"")
-            let sweepScript = "tell application \"System Events\" to delete (every login item whose path starts with \"\(escapedAppPath)\" or name is \"\(escapedAppName)\")"
-            _ = SystemScanner.runShell("/usr/bin/osascript", args: ["-e", sweepScript])
+            if removingAppBundle || !loginItemsSelected.isEmpty {
+                let escapedAppPath = Self.escapeAppleScriptString(app.appPath)
+                let escapedAppName = Self.escapeAppleScriptString(app.name)
+                let sweepScript = "tell application \"System Events\" to delete (every login item whose path starts with \"\(escapedAppPath)\" or name is \"\(escapedAppName)\")"
+                _ = SystemScanner.runShell("/usr/bin/osascript", args: ["-e", sweepScript])
+            }
 
             // Verify: a login item only counts as removed if it is really gone from System Events
             var failedItems: [String] = []
@@ -333,6 +346,83 @@ final class AppUninstaller: ObservableObject {
         )
     }
 
+    nonisolated static func escapeAppleScriptString(_ input: String) -> String {
+        input
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+
+    nonisolated static func matchesAppEntry(
+        _ itemName: String,
+        appName: String,
+        bundleId: String,
+        appPath: String
+    ) -> Bool {
+        let lower = itemName.lowercased()
+        let bundleLower = bundleId.lowercased()
+
+        // 1. Strict bundle ID match with segment boundaries (never blindly truncate 4+-component IDs)
+        var bundlePrefixes: [String] = []
+        if !bundleLower.isEmpty {
+            bundlePrefixes.append(bundleLower)
+        }
+        if bundleLower.contains("cleanmymac") {
+            bundlePrefixes.append("com.macpaw.cleanmymac")
+        }
+
+        let segmentDelimiters: Set<Character> = [".", "-", "_", " "]
+        for prefix in bundlePrefixes where prefix.count >= 6 {
+            if lower == prefix { return true }
+            for delim in segmentDelimiters where lower.hasPrefix("\(prefix)\(delim)") {
+                return true
+            }
+            // Handle Apple group/TeamID prefixes such as "group.com.vendor.app" or "TEAMID.com.vendor.app"
+            if let dotRange = lower.range(of: ".\(prefix)") {
+                if dotRange.upperBound == lower.endIndex {
+                    return true
+                }
+                let nextChar = lower[dotRange.upperBound]
+                if segmentDelimiters.contains(nextChar) {
+                    return true
+                }
+            }
+        }
+
+        // 2. Strict app/folder name match on boundary-delimited basenames, blocking short/generic words
+        var entryBase = lower
+        for ext in [".binarycookies", ".savedstate", ".webarchive", ".plist", ".crash", ".log", ".bom", ".app", ".ips"] {
+            if entryBase.hasSuffix(ext) {
+                entryBase = String(entryBase.dropLast(ext.count))
+                break
+            }
+        }
+
+        let genericNames: Set<String> = [
+            "code", "notes", "mail", "chat", "maps", "home", "news", "books", "music", "photos",
+            "finder", "safari", "clock", "files", "store", "drive", "cloud", "voice", "video",
+            "audio", "print", "setup", "helper", "agent", "update", "updater", "install",
+            "installer", "system", "apple", "tools", "utils", "player", "viewer", "reader",
+            "editor", "studio", "server", "client", "manager"
+        ]
+
+        let appFolderName = URL(fileURLWithPath: appPath).deletingPathExtension().lastPathComponent
+        let candidates = [
+            appName.lowercased(),
+            appName.replacingOccurrences(of: " ", with: "").lowercased(),
+            appFolderName.lowercased()
+        ]
+
+        for candidate in candidates {
+            guard candidate.count >= 5, !genericNames.contains(candidate) else { continue }
+            if entryBase == candidate { return true }
+            for delim in segmentDelimiters where entryBase.hasPrefix("\(candidate)\(delim)") {
+                return true
+            }
+        }
+
+        return false
+    }
+
     nonisolated static func scanAssociatedFiles(for app: InstalledAppInfo, homeDir: String) -> [AssociatedAppFile] {
         var results: [AssociatedAppFile] = []
         var seenPaths = Set<String>()
@@ -359,37 +449,8 @@ final class AppUninstaller: ObservableObject {
         // 1. Always add the main .app bundle
         addFile(path: app.appPath, kind: .appBundle)
 
-        // Build search tokens from bundleId and app name
-        // Example: bundleId = "com.macpaw.CleanMyMac5", name = "CleanMyMac_5" or "CleanMyMac"
-        let bundleLower = app.bundleId.lowercased()
-        let bundleParts = bundleLower.split(separator: ".").map(String.init)
-        let appFolderName = URL(fileURLWithPath: app.appPath).deletingPathExtension().lastPathComponent
-        let cleanName = app.name.replacingOccurrences(of: " ", with: "").lowercased()
-        let rawNameLower = app.name.lowercased()
-        let folderNameLower = appFolderName.lowercased()
-
-        // Vendor prefix (e.g., "com.macpaw." or "com.bjango.istatmenus")
-        var bundlePrefix = bundleLower
-        if bundleParts.count >= 3 {
-            // e.g. com.macpaw.cleanmymac5 -> check both full bundleId and vendor+product prefix
-            bundlePrefix = "\(bundleParts[0]).\(bundleParts[1]).\(bundleParts[2])"
-        }
-
-        // Specific known vendor prefixes when a single vendor bundle corresponds to the app
-        var extraPrefixes: [String] = [bundleLower, bundlePrefix]
-        if bundleLower.contains("cleanmymac") || bundleLower.contains("macpaw") {
-            extraPrefixes.append("com.macpaw.cleanmymac")
-        }
-
         func matchesApp(_ itemName: String) -> Bool {
-            let lower = itemName.lowercased()
-            for prefix in extraPrefixes where prefix.count >= 6 {
-                if lower.contains(prefix) { return true }
-            }
-            if cleanName.count >= 4 && lower.contains(cleanName) { return true }
-            if rawNameLower.count >= 4 && lower.contains(rawNameLower) { return true }
-            if folderNameLower.count >= 4 && lower.contains(folderNameLower) { return true }
-            return false
+            Self.matchesAppEntry(itemName, appName: app.name, bundleId: app.bundleId, appPath: app.appPath)
         }
 
         // 2. Check macOS Login Items via System Events (plus embedded LoginItem helpers)

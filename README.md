@@ -1,4 +1,4 @@
-# MacCare 2.5 — Native macOS System Health, Cleanup, Uninstaller & Malware Suite
+# MacCare 2.6 — Native macOS System Health, Cleanup, Uninstaller & Malware Suite
 
 **MacCare** is a lightweight (~2.7 MB), 100% native SwiftUI macOS utility.
 
@@ -10,7 +10,21 @@ It performs **read-only diagnostics first**, dynamically adapts to the Mac hardw
 
 ---
 
-## What's New in 2.5
+## What's New in 2.6
+
+- **7 High-Severity Stability, Safety & Security Fixes:**
+  - **Safer App Uninstaller (`AppUninstaller.swift`):** Strict boundary-delimited matching with generic/short-name guardrails prevents false-positive matches on unrelated apps/daemons, and a `scanGeneration` race guard ensures rapid switching never uninstalls the wrong app.
+  - **Deadlock-Free Network & Malware Scanners (`NetworkPrivacyMonitor.swift`, `MalwareScanner.swift`):** Eliminated unread stderr pipe deadlocks; isolated YARA `stdout` parsing so file-permission errors no longer trigger false `CRITICAL` malware findings; fixed combined cloud YARA feed validation; checked `codesign --verify` exit codes across custom `.app` targets and `/Applications`; and assembled signature tokens at runtime so compiled binaries never trip Apple `XProtect_MACOS_SOMA_C`.
+  - **Trap-Free Screen Cleaner (`ScreenCleanerManager.swift`):** Added global `⌘ + Esc` monitoring and automatic exit on focus loss (`didResignActiveNotification`) so overlays never trap your displays.
+  - **Non-Blocking Touch ID Elevation (`TouchIDManager.swift`):** Moved `NSAppleScript` execution off `@MainActor` and automatically falls back from `sudo -S` to `NSAppleScript` when fingerprint auth is unavailable (e.g., clamshell mode).
+- **7 MacBook Air Optimizations:**
+  - **Memory, Swap & Top-RAM Consumers:** Tracks dynamic page size, swap usage, `memorystatus_vm_pressure_level`, swapouts delta, and top RSS processes with a safe **Quit** button for user GUI apps.
+  - **Fanless Thermal, Power & Battery Telemetry:** Monitors `ProcessInfo.thermalState`, Low Power Mode, sleep-preventing assertions, Battery `tcpkeepalive`, LaunchAgent `Running`/`KeepAlive` badges, and IOKit `AppleSmartBattery` temperature (°C) & raw vs. design mAh.
+  - **SSD Low-Headroom Guard & Blind-Spot Cleanup:** Alerts below 20 GB strict free SSD, reads optional `smartctl` NVMe wear, dynamically scans `~/.cache/*` (`>= 25 MB`), adds Xcode `Archives`/`Previews`/DeviceSupport, Chrome `Code Cache`/`Service Worker`, VM/Docker/iCloud stores, and audits oversized (`>= 250 MB`) containers.
+  - **Apple Silicon Audit, Real macOS Updates & Opt-In Menu Bar Monitor:** Detects Rosetta 2 processes & Universal vs. Intel-only apps, checks `/Library/Preferences/com.apple.SoftwareUpdate.plist`, supports Daily/Weekly smart threshold alerts, and adds an opt-in lightweight Menu Bar monitor (disabled by default for 0 MB idle RAM).
+- **Expanded Unit Tests (`82/82` checks):** Added `CoreLogicTests.swift` and `TouchIDManagerTests` fallback coverage.
+
+### Earlier Highlights (2.5)
 
 - **Single-prompt Touch ID & in-process `NSAppleScript` elevation.** Eliminated double-prompting on privileged actions: when `/etc/pam.d/sudo_local` (`pam_tid.so`) is active, MacCare elevates directly via single-prompt Touch ID with zero password entry; otherwise it uses in-process `NSAppleScript` so `SecurityAgent` attributes the request directly to `MacCare.app` and caches the authorization right in-process.
 - **Interactive Terminal helper & live status sync for `sudo` Touch ID.** Because macOS 27's `kTCCServiceSystemPolicySysAdminFiles` blocks background AppleScript helpers from modifying `/etc/pam.d/`, **Enable Touch ID for Sudo** now launches a self-cleaning interactive Terminal helper, verifies `/etc/pam.d/sudo_local` (`0444`, `root:wheel`) on disk, and updates the **Configured & Active** badge live (as well as whenever MacCare regains focus).
@@ -80,8 +94,8 @@ See [Releases](https://github.com/ChipGillespie/MacCare/releases) for full versi
 ## Install (DMG Installer or Build from Source)
 
 ### Option A — Quick Install via `.dmg` (No Compiler Required)
-1. Download **`MacCare-v2.5.dmg`** from the [**Latest GitHub Release**](https://github.com/ChipGillespie/MacCare/releases/latest).
-2. Double-click `MacCare-v2.5.dmg` and drag **`MacCare.app`** into **`Applications`**.
+1. Download **`MacCare-v2.6.dmg`** from the [**Latest GitHub Release**](https://github.com/ChipGillespie/MacCare/releases/latest).
+2. Double-click `MacCare-v2.6.dmg` and drag **`MacCare.app`** into **`Applications`**.
 3. On first launch on a new Mac, run `xattr -cr /Applications/MacCare.app` (or right-click `MacCare.app` → **Open**) so macOS Gatekeeper allows the bundle.
 
 ### Option B — Build from Source in 10 Seconds
@@ -111,7 +125,8 @@ MacCare/
 ├── Tests/
 │   ├── LsofParserTests.swift         # Standalone tests for the lsof parser (canned TCP/UDP rows)
 │   ├── TouchIDManagerTests.swift     # Standalone tests for Touch ID diagnostics & PAM config parsing
-│   └── run_tests.sh                  # Compiles and runs the tests: ./Tests/run_tests.sh
+│   ├── CoreLogicTests.swift          # Standalone tests for uninstaller, YARA, Sparkle, telemetry & JSON
+│   └── run_tests.sh                  # Compiles and runs the tests: bash Tests/run_tests.sh
 └── Sources/
     ├── MacCareApp.swift              # App entry point, Help menu + --background-scan CLI handler
     ├── Models.swift                  # Data models for system metrics, cleanup, uninstaller & updates

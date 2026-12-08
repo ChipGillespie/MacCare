@@ -188,19 +188,43 @@ public final class TouchIDManager: ObservableObject {
 
     // MARK: - Privileged Execution
 
-    /// Executes an AppleScript `do shell script ... with administrator privileges` in-process via `NSAppleScript`
-    /// so macOS attributes the authorization request directly to the signed `MacCare.app` bundle.
-    public func executeAppleScriptInProcess(command: String, reason: String) -> PrivilegedCommandResult {
-        let source = Self.buildAdminAppleScript(command: command, prompt: reason)
+    /// Executes an AppleScript `do shell script ... with administrator privileges` on the caller's thread
+    /// so `SecurityAgent` prompts without freezing `@MainActor`.
+    nonisolated private static func runAppleScriptBlocking(command: String, reason: String) -> PrivilegedCommandResult {
+        let source = buildAdminAppleScript(command: command, prompt: reason)
         guard let script = NSAppleScript(source: source) else {
             return PrivilegedCommandResult(output: "Failed to initialize NSAppleScript.", success: false, canceled: false)
         }
         var errorDict: NSDictionary?
         let descriptor = script.executeAndReturnError(&errorDict)
         if let errorDict = errorDict {
-            return Self.parseAppleScriptError(errorDict)
+            return parseAppleScriptError(errorDict)
         }
         return PrivilegedCommandResult(output: descriptor.stringValue ?? "", success: true, canceled: false)
+    }
+
+    /// Executes an AppleScript `do shell script ... with administrator privileges` in-process via `NSAppleScript`
+    /// so macOS attributes the authorization request directly to the signed `MacCare.app` bundle.
+    public func executeAppleScriptInProcess(command: String, reason: String) -> PrivilegedCommandResult {
+        Self.runAppleScriptBlocking(command: command, reason: reason)
+    }
+
+    /// Determines whether a non-zero `sudo -S` invocation failed to authenticate (rather than the target command failing)
+    /// and should seamlessly fall back to the `NSAppleScript` administrator dialog.
+    nonisolated public static func shouldFallbackToAppleScript(sudoExitCode: Int32, sudoOutput: String) -> Bool {
+        guard sudoExitCode != 0 else { return false }
+        let lower = sudoOutput.lowercased()
+        let authFailureMarkers = [
+            "password is required",
+            "no tty present",
+            "no askpass",
+            "sorry, try again",
+            "incorrect password attempt",
+            "unable to authenticate",
+            "authentication failure",
+            "not in the sudoers"
+        ]
+        return authFailureMarkers.contains(where: { lower.contains($0) })
     }
 
     /// Runs a root command via `/usr/bin/sudo` when `/etc/pam.d/sudo_local` (`pam_tid.so`) is active,
@@ -224,11 +248,11 @@ public final class TouchIDManager: ObservableObject {
         }
     }
 
-    /// Centralized runner for privileged system commands without double-prompting:
-    /// - When Touch ID is enabled and `/etc/pam.d/sudo_local` (`pam_tid.so`) is configured, runs via `sudo`
+    /// Centralized runner for privileged system commands without double-prompting or blocking the main thread:
+    /// - When Touch ID is enabled and `/etc/pam.d/sudo_local` (`pam_tid.so`) is configured, tries `sudo` first
     ///   so macOS prompts once with Touch ID and executes immediately as root.
-    /// - Otherwise, executes in-process via `NSAppleScript` so `SecurityAgent` attributes the elevation
-    ///   directly to the signed `MacCare.app` bundle (and caches the authorization right in-process).
+    /// - If `sudo` cannot authenticate non-interactively (e.g., clamshell mode or "Use Password..."), or if
+    ///   Touch ID isn't configured, runs `NSAppleScript` off the main actor via `Task.detached`.
     public func runPrivilegedCommand(_ command: String, reason: String) async -> PrivilegedCommandResult {
         refreshStatus()
 
@@ -241,14 +265,15 @@ public final class TouchIDManager: ObservableObject {
                 return PrivilegedCommandResult(output: sudoRes.output, success: true, canceled: false)
             }
 
-            let lower = sudoRes.output.lowercased()
-            if lower.contains("sorry, try again") || lower.contains("password is required") || lower.contains("incorrect password attempt") {
-                return PrivilegedCommandResult(output: "Canceled by user.", success: false, canceled: true)
+            if !Self.shouldFallbackToAppleScript(sudoExitCode: sudoRes.exitCode, sudoOutput: sudoRes.output) {
+                return PrivilegedCommandResult(output: sudoRes.output, success: false, canceled: false)
             }
-            return PrivilegedCommandResult(output: sudoRes.output, success: false, canceled: false)
+            // Fall through to NSAppleScript password/Touch ID prompt off the main thread
         }
 
-        return executeAppleScriptInProcess(command: command, reason: reason)
+        return await Task.detached(priority: .userInitiated) {
+            Self.runAppleScriptBlocking(command: command, reason: reason)
+        }.value
     }
 
     // MARK: - Sudo PAM Configuration Helpers

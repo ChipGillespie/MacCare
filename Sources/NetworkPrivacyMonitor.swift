@@ -70,6 +70,7 @@ final class NetworkPrivacyMonitor: ObservableObject {
     @Published var stealthModeEnabled: Bool = false
     @Published var activeSystemExtensionsCount: Int = 0
     @Published var isScanning: Bool = false
+    @Published var tccAccessLimited: Bool = false
     @Published var statusMessage: String?
     @Published var lastUpdated: Date?
 
@@ -78,19 +79,19 @@ final class NetworkPrivacyMonitor: ObservableObject {
         isScanning = true
         statusMessage = nil
 
-        let (listeners, established, fwOn, stealthOn, sysExtCount, privApps) = await Task.detached(priority: .userInitiated) { () -> (
+        let (listeners, established, fwOn, stealthOn, sysExtCount, privResult) = await Task.detached(priority: .userInitiated) { () -> (
             [NetworkConnectionItem],
             [NetworkConnectionItem],
             Bool,
             Bool,
             Int,
-            [AppPrivacyEntry]
+            ([AppPrivacyEntry], Bool)
         ) in
             let (listenList, estList) = Self.collectNetworkConnections()
             let (fw, stealth) = Self.checkFirewallState()
             let extCount = Self.countSystemExtensions()
-            let apps = Self.auditAppPrivacyPermissions()
-            return (listenList, estList, fw, stealth, extCount, apps)
+            let appsResult = Self.auditAppPrivacyPermissions()
+            return (listenList, estList, fw, stealth, extCount, appsResult)
         }.value
 
         self.listeningPorts = listeners
@@ -98,7 +99,8 @@ final class NetworkPrivacyMonitor: ObservableObject {
         self.firewallEnabled = fwOn
         self.stealthModeEnabled = stealthOn
         self.activeSystemExtensionsCount = sysExtCount
-        self.privacyEntries = privApps
+        self.privacyEntries = privResult.0
+        self.tccAccessLimited = privResult.1
         self.lastUpdated = Date()
         self.isScanning = false
     }
@@ -217,17 +219,21 @@ final class NetworkPrivacyMonitor: ObservableObject {
 
     // MARK: - App Privacy Permissions Audit
 
-    nonisolated private static func auditAppPrivacyPermissions() -> [AppPrivacyEntry] {
+    nonisolated private static func auditAppPrivacyPermissions() -> ([AppPrivacyEntry], Bool) {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.path
         let appDirs = ["/Applications", "\(home)/Applications"]
 
-        // Query user TCC database if readable for explicit grants
+        // Query user TCC database in read-only mode if readable for explicit grants
         var tccGrantsByBundle: [String: [String]] = [:]
+        var tccLimited = true
         let userTCCPath = "\(home)/Library/Application Support/com.apple.TCC/TCC.db"
         if fm.isReadableFile(atPath: userTCCPath) {
             let sql = "SELECT client, service FROM access WHERE auth_value = 2;"
-            let out = runCommand("/usr/bin/sqlite3", arguments: [userTCCPath, sql])
+            let out = runCommand("/usr/bin/sqlite3", arguments: ["-readonly", userTCCPath, sql])
+            if !out.isEmpty || runCommand("/usr/bin/sqlite3", arguments: ["-readonly", userTCCPath, "SELECT count(*) FROM access;"]).trimmingCharacters(in: .whitespacesAndNewlines).allSatisfy(\.isNumber) {
+                tccLimited = false
+            }
             for line in out.components(separatedBy: .newlines) {
                 let parts = line.split(separator: "|").map(String.init)
                 if parts.count == 2 {
@@ -308,7 +314,7 @@ final class NetworkPrivacyMonitor: ObservableObject {
             }
             return $0.appName.localizedCaseInsensitiveCompare($1.appName) == .orderedAscending
         }
-        return results
+        return (results, tccLimited)
     }
 
     nonisolated private static func runCommand(_ launchPath: String, arguments: [String]) -> String {
@@ -317,7 +323,7 @@ final class NetworkPrivacyMonitor: ObservableObject {
         process.arguments = arguments
         let pipe = Pipe()
         process.standardOutput = pipe
-        process.standardError = Pipe()
+        process.standardError = FileHandle.nullDevice
         do {
             try process.run()
             let data = pipe.fileHandleForReading.readDataToEndOfFile()

@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
-import UserNotifications
+import IOKit
+import CryptoKit
 
 @MainActor
 final class SystemScanner: ObservableObject {
@@ -46,7 +47,7 @@ final class SystemScanner: ObservableObject {
         let fm = FileManager.default
         try? fm.createDirectory(atPath: appSupportDir, withIntermediateDirectories: true)
         if let data = try? JSONEncoder().encode(report) {
-            try? data.write(to: URL(fileURLWithPath: lastReportPath))
+            try? data.write(to: URL(fileURLWithPath: lastReportPath), options: .atomic)
         }
     }
 
@@ -54,11 +55,12 @@ final class SystemScanner: ObservableObject {
         guard !isScanning else { return }
         isScanning = true
         statusBannerMessage = nil
-        scanProgressText = "Checking hardware, battery, AI clutter, caches, and startup items..."
+        scanProgressText = "Checking hardware, battery, thermal state, AI clutter, caches, and startup items..."
 
         let home = homeDir
+        let prevSwapouts = report?.metrics.memorySwapoutsCount
         let newReport = await Task.detached(priority: .userInitiated) { () -> ScanReport in
-            let metrics = Self.collectSystemMetrics()
+            let metrics = Self.collectSystemMetrics(previousSwapouts: prevSwapouts)
             let recommendations = Self.collectRecommendations(homeDir: home)
             let security = Self.collectSecurityAudit(homeDir: home)
             return ScanReport(
@@ -75,16 +77,59 @@ final class SystemScanner: ObservableObject {
         scanProgressText = "Last scan completed at \( newReport.timestamp.formatted(date: .abbreviated, time: .shortened) )"
     }
 
-    // MARK: - Background CLI Mode (Weekly Scheduled Run)
+    /// Refreshes lightweight live telemetry (memory, swap, thermal, battery, storage) without re-running full disk scans.
+    func refreshQuickMetrics() async {
+        guard !isScanning else { return }
+        let prevSwapouts = report?.metrics.memorySwapoutsCount
+        let freshMetrics = await Task.detached(priority: .userInitiated) {
+            Self.collectSystemMetrics(previousSwapouts: prevSwapouts)
+        }.value
+
+        if var current = report {
+            current.metrics = freshMetrics
+            current.timestamp = Date()
+            self.report = current
+            saveReport(current)
+        } else {
+            await runFullScan()
+        }
+    }
+
+    /// Safely asks a regular user GUI application (never system daemons) to quit to relieve 8 GB RAM / swap pressure.
+    func terminateRunningApp(pid: Int32) -> Bool {
+        guard pid > 0, let running = NSRunningApplication(processIdentifier: pid) else { return false }
+        guard running.activationPolicy == .regular else { return false }
+        let ok = running.terminate()
+        if ok {
+            let appName = running.localizedName ?? "App"
+            statusBannerMessage = "Requested '\(appName)' (PID \(pid)) to quit to free Unified Memory."
+            Task {
+                try? await Task.sleep(nanoseconds: 900_000_000)
+                await refreshQuickMetrics()
+            }
+        }
+        return ok
+    }
+
+    // MARK: - Background CLI Mode (Scheduled Health Check)
 
     static func runBackgroundScanAndNotify() async {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let appSupport = "\(home)/Library/Application Support/MacCare"
+        let reportFile = "\(appSupport)/last_report.json"
+
+        var previousSwapouts: Int64? = nil
+        if let existingData = FileManager.default.contents(atPath: reportFile),
+           let existingReport = try? JSONDecoder().decode(ScanReport.self, from: existingData) {
+            previousSwapouts = existingReport.metrics.memorySwapoutsCount
+        }
+
         sendNotification(
-            title: "MacCare Weekly Check Started",
-            body: "Scanning your Mac's storage, AI clutter, caches, battery, and security..."
+            title: "MacCare Health Check Started",
+            body: "Scanning your Mac's storage, memory/swap, thermals, caches, battery, and security..."
         )
 
-        let metrics = collectSystemMetrics()
+        let metrics = collectSystemMetrics(previousSwapouts: previousSwapouts)
         let recommendations = collectRecommendations(homeDir: home)
         let security = collectSecurityAudit(homeDir: home)
         let report = ScanReport(
@@ -94,26 +139,37 @@ final class SystemScanner: ObservableObject {
             security: security
         )
 
-        let appSupport = "\(home)/Library/Application Support/MacCare"
         try? FileManager.default.createDirectory(atPath: appSupport, withIntermediateDirectories: true)
         if let data = try? JSONEncoder().encode(report) {
-            try? data.write(to: URL(fileURLWithPath: "\(appSupport)/last_report.json"))
+            try? data.write(to: URL(fileURLWithPath: reportFile), options: .atomic)
         }
 
         let cleanableStr = ByteCountFormatter.string(fromByteCount: report.totalCleanableBytes, countStyle: .file)
         let freeStr = ByteCountFormatter.string(fromByteCount: metrics.diskFreeBytes, countStyle: .file)
-        let secStatus = security.allSecure ? "Security OK" : "Review Startup Items"
+        let alerts = evaluateHealthAlerts(metrics: metrics, security: security)
 
-        sendNotification(
-            title: "MacCare Weekly Check Complete",
-            body: "Free space: \(freeStr) • Safe to clean: \(cleanableStr) • \(secStatus). Open MacCare to review."
-        )
+        if alerts.isEmpty {
+            sendNotification(
+                title: "MacCare Health Check Complete",
+                body: "Free: \(freeStr) • Safe to clean: \(cleanableStr) • All Air health checks nominal."
+            )
+        } else {
+            let alertText = alerts.prefix(2).joined(separator: "; ")
+            sendNotification(
+                title: "MacCare Health Alert (\(alerts.count) notice\(alerts.count == 1 ? "" : "s"))",
+                body: "\(alertText). Free: \(freeStr) • Cleanable: \(cleanableStr)."
+            )
+        }
         try? await Task.sleep(nanoseconds: 1_500_000_000)
     }
 
     nonisolated static func sendNotification(title: String, body: String) {
-        let escapedTitle = title.replacingOccurrences(of: "\"", with: "\\\"")
-        let escapedBody = body.replacingOccurrences(of: "\"", with: "\\\"")
+        let escapedTitle = title
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let escapedBody = body
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
         let script = "display notification \"\(escapedBody)\" with title \"\(escapedTitle)\" sound name \"Glass\""
         _ = runShell("/usr/bin/osascript", args: ["-e", script])
     }
@@ -273,7 +329,9 @@ final class SystemScanner: ObservableObject {
 
             switch item.kind {
             case .loginItem:
-                let escapedName = item.name.replacingOccurrences(of: "\"", with: "\\\"")
+                let escapedName = item.name
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "\"", with: "\\\"")
                 let script = "tell application \"System Events\" to delete login item \"\(escapedName)\""
                 _ = Self.runShell("/usr/bin/osascript", args: ["-e", script])
                 return "Removed Login Item '\(item.name)' from macOS Login Items."
@@ -286,8 +344,9 @@ final class SystemScanner: ObservableObject {
                 return "Unloaded and moved User LaunchAgent '\(item.name)' to your Trash."
             case .systemAgent, .systemDaemon:
                 let escapedPath = item.path.replacingOccurrences(of: "'", with: "'\\''")
-                let trashDest = "\(home)/.Trash/\(item.name)-\(Int(Date().timeIntervalSince1970))".replacingOccurrences(of: "'", with: "'\\''")
-                let cmd = "/bin/launchctl bootout system '\(escapedPath)' 2>/dev/null || /bin/launchctl unload '\(escapedPath)' 2>/dev/null || true ; /bin/mv -f '\(escapedPath)' '\(trashDest)' && /usr/sbin/chown \(uid):staff '\(trashDest)'"
+                let shortHash = SHA256.hash(data: Data(item.path.utf8)).prefix(3).map { String(format: "%02x", $0) }.joined()
+                let trashDest = "\(home)/.Trash/\(item.name)-\(Int(Date().timeIntervalSince1970))-\(shortHash)".replacingOccurrences(of: "'", with: "'\\''")
+                let cmd = "/bin/launchctl bootout system '\(escapedPath)' 2>/dev/null || /bin/launchctl unload '\(escapedPath)' 2>/dev/null || true ; /bin/mv -n '\(escapedPath)' '\(trashDest)' && /usr/sbin/chown \(uid):staff '\(trashDest)'"
                 let result = await TouchIDManager.shared.runPrivilegedCommand(
                     cmd,
                     reason: "Authenticate with Touch ID to unload and move '\(item.name)' to Trash"
@@ -306,27 +365,31 @@ final class SystemScanner: ObservableObject {
         statusBannerMessage = msg
     }
 
-    // MARK: - Weekly Schedule (LaunchAgent)
+    // MARK: - Background Schedule (LaunchAgent)
 
     func updateSchedule(_ newSchedule: ScheduleConfig) {
         self.schedule = newSchedule
         let fm = FileManager.default
         try? fm.createDirectory(atPath: appSupportDir, withIntermediateDirectories: true)
         if let data = try? JSONEncoder().encode(newSchedule) {
-            try? data.write(to: URL(fileURLWithPath: scheduleConfigPath))
+            try? data.write(to: URL(fileURLWithPath: scheduleConfigPath), options: .atomic)
         }
 
         let uid = getuid()
         if newSchedule.isEnabled {
-            let executablePath = "/Applications/MacCare.app/Contents/MacOS/MacCare"
+            let executablePath = Bundle.main.executablePath ?? "/Applications/MacCare.app/Contents/MacOS/MacCare"
+            var calendarInterval: [String: Int] = [
+                "Hour": newSchedule.hour,
+                "Minute": newSchedule.minute
+            ]
+            if newSchedule.frequency == .weekly {
+                calendarInterval["Weekday"] = newSchedule.weekday
+            }
+
             let plist: [String: Any] = [
                 "Label": "com.chip.maccare.weekly",
                 "ProgramArguments": [executablePath, "--background-scan"],
-                "StartCalendarInterval": [
-                    "Weekday": newSchedule.weekday,
-                    "Hour": newSchedule.hour,
-                    "Minute": newSchedule.minute
-                ],
+                "StartCalendarInterval": calendarInterval,
                 "StandardOutPath": "\(appSupportDir)/weekly_scan.log",
                 "StandardErrorPath": "\(appSupportDir)/weekly_scan.log",
                 "RunAtLoad": false
@@ -334,16 +397,20 @@ final class SystemScanner: ObservableObject {
             let launchAgentsDir = "\(homeDir)/Library/LaunchAgents"
             try? fm.createDirectory(atPath: launchAgentsDir, withIntermediateDirectories: true)
             if let plistData = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) {
-                try? plistData.write(to: URL(fileURLWithPath: launchAgentPath))
+                try? plistData.write(to: URL(fileURLWithPath: launchAgentPath), options: .atomic)
             }
             _ = Self.runShell("/bin/launchctl", args: ["bootout", "gui/\(uid)", launchAgentPath])
             _ = Self.runShell("/bin/launchctl", args: ["bootstrap", "gui/\(uid)", launchAgentPath])
-            let dayName = ScheduleConfig.weekdays.first(where: { $0.0 == newSchedule.weekday })?.1 ?? "Sunday"
-            statusBannerMessage = String(format: "Weekly background scan scheduled for %@s at %02d:%02d.", dayName, newSchedule.hour, newSchedule.minute)
+            if newSchedule.frequency == .daily {
+                statusBannerMessage = String(format: "Daily background scan scheduled at %02d:%02d.", newSchedule.hour, newSchedule.minute)
+            } else {
+                let dayName = ScheduleConfig.weekdays.first(where: { $0.0 == newSchedule.weekday })?.1 ?? "Sunday"
+                statusBannerMessage = String(format: "Weekly background scan scheduled for %@s at %02d:%02d.", dayName, newSchedule.hour, newSchedule.minute)
+            }
         } else {
             _ = Self.runShell("/bin/launchctl", args: ["bootout", "gui/\(uid)", launchAgentPath])
             try? fm.removeItem(atPath: launchAgentPath)
-            statusBannerMessage = "Weekly background schedule turned off."
+            statusBannerMessage = "Background health schedule turned off."
         }
     }
 
@@ -358,11 +425,11 @@ final class SystemScanner: ObservableObject {
     // MARK: - Collectors
 
     nonisolated static var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.5"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.6"
     }
 
     nonisolated static var appBuildNumber: String {
-        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "25"
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "26"
     }
 
     nonisolated static func detectHardwareModel() -> String {
@@ -395,7 +462,100 @@ final class SystemScanner: ObservableObject {
         return "Mac"
     }
 
-    nonisolated static func collectSystemMetrics() -> SystemMetrics {
+    nonisolated static func parseSwapUsage(_ raw: String) -> (usedGB: Double, totalGB: Double) {
+        func extractGB(label: String) -> Double {
+            guard let range = raw.range(of: "\(label) = ") else { return 0 }
+            let after = raw[range.upperBound...]
+            let token = after.split(separator: " ", maxSplits: 1).first.map(String.init) ?? ""
+            guard !token.isEmpty else { return 0 }
+            let upper = token.uppercased()
+            if upper.hasSuffix("G"), let val = Double(upper.dropLast()) {
+                return val
+            } else if upper.hasSuffix("M"), let val = Double(upper.dropLast()) {
+                return val / 1024.0
+            } else if upper.hasSuffix("K"), let val = Double(upper.dropLast()) {
+                return val / (1024.0 * 1024.0)
+            } else if let val = Double(upper) {
+                return val / 1024.0
+            }
+            return 0
+        }
+        return (extractGB(label: "used"), extractGB(label: "total"))
+    }
+
+    nonisolated static func parseBatteryTemperatureC(rawValue: Int) -> Double? {
+        if rawValue > 10000 {
+            let celsius = (Double(rawValue) / 100.0) - 273.15
+            return (0.0...95.0).contains(celsius) ? celsius : nil
+        } else if (1000...9500).contains(rawValue) {
+            return Double(rawValue) / 100.0
+        }
+        return nil
+    }
+
+    nonisolated static func evaluateHealthAlerts(metrics: SystemMetrics, security: SecurityAudit) -> [String] {
+        var alerts: [String] = []
+        if metrics.isLowSSDHeadroom {
+            let freeStr = ByteCountFormatter.string(fromByteCount: metrics.diskFreeBytes, countStyle: .file)
+            alerts.append("Low SSD Free Space (\(freeStr))")
+        }
+        if metrics.memorySwapUsedGB >= 2.0 || metrics.memoryPressureLevel != "Normal" {
+            alerts.append(String(format: "High Memory/Swap Pressure (%.1f GB Swap, %@)", metrics.memorySwapUsedGB, metrics.memoryPressureLevel))
+        }
+        if metrics.thermalState == "Serious" || metrics.thermalState == "Critical" {
+            alerts.append("Thermal Throttling Risk (\(metrics.thermalState))")
+        }
+        if metrics.hasBattery && metrics.batteryCondition.lowercased() != "normal" && !metrics.batteryCondition.isEmpty {
+            alerts.append("Battery Service Recommended (\(metrics.batteryCondition))")
+        }
+        if !security.allSecure {
+            alerts.append("Review Security / Startup Items")
+        }
+        return alerts
+    }
+
+    nonisolated private static func readBatteryTelemetryFromIOKit(into m: inout SystemMetrics) -> Bool {
+        guard let matching = IOServiceMatching("AppleSmartBattery") else { return false }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        guard service != 0 else { return false }
+        defer { IOObjectRelease(service) }
+
+        var propsRef: Unmanaged<CFMutableDictionary>?
+        guard IORegistryEntryCreateCFProperties(service, &propsRef, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+              let props = propsRef?.takeRetainedValue() as? [String: Any] else {
+            return false
+        }
+
+        m.hasBattery = true
+        if let tempRaw = props["Temperature"] as? Int,
+           let tempC = parseBatteryTemperatureC(rawValue: tempRaw) {
+            m.batteryTemperatureC = tempC
+        }
+        if let design = props["DesignCapacity"] as? Int, design > 0 {
+            m.batteryDesignCapacityMah = design
+        }
+        if let rawMax = (props["AppleRawMaxCapacity"] as? Int) ?? (props["NominalChargeCapacity"] as? Int), rawMax > 0 {
+            m.batteryRawMaxCapacityMah = rawMax
+        }
+        if let amp = props["Amperage"] as? Int {
+            m.batteryAmperageMa = amp
+        }
+        if let ext = props["ExternalConnected"] as? Bool {
+            m.onACPower = ext
+        }
+        if let chg = props["IsCharging"] as? Bool {
+            m.isCharging = chg
+        }
+        if m.batteryChargePercent == 0, let pct = props["CurrentCapacity"] as? Int {
+            m.batteryChargePercent = pct
+        }
+        if m.batteryCycleCount == 0, let cycles = props["CycleCount"] as? Int {
+            m.batteryCycleCount = cycles
+        }
+        return true
+    }
+
+    nonisolated static func collectSystemMetrics(previousSwapouts: Int64? = nil) -> SystemMetrics {
         var m = SystemMetrics()
 
         m.macModel = detectHardwareModel()
@@ -435,33 +595,51 @@ final class SystemScanner: ObservableObject {
         }
         m.localSnapshotCount = localSnapshotDates().count
 
-        // Battery
+        // Battery (IOKit + SPPowerDataType)
+        let foundIOKitBattery = readBatteryTelemetryFromIOKit(into: &m)
         let powerOut = runShell("/usr/sbin/system_profiler", args: ["SPPowerDataType"])
+        var sawSPPowerBattery = false
         for line in powerOut.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("State of Charge (%):") {
+                sawSPPowerBattery = true
                 m.batteryChargePercent = Int(trimmed.replacingOccurrences(of: "State of Charge (%):", with: "").trimmingCharacters(in: .whitespaces)) ?? 0
             } else if trimmed.hasPrefix("Maximum Capacity:") {
+                sawSPPowerBattery = true
                 m.batteryMaxCapacity = trimmed.replacingOccurrences(of: "Maximum Capacity:", with: "").trimmingCharacters(in: .whitespaces)
             } else if trimmed.hasPrefix("Cycle Count:") {
+                sawSPPowerBattery = true
                 m.batteryCycleCount = Int(trimmed.replacingOccurrences(of: "Cycle Count:", with: "").trimmingCharacters(in: .whitespaces)) ?? 0
             } else if trimmed.hasPrefix("Condition:") {
+                sawSPPowerBattery = true
                 m.batteryCondition = trimmed.replacingOccurrences(of: "Condition:", with: "").trimmingCharacters(in: .whitespaces)
             } else if trimmed.hasPrefix("Charging:") && m.isCharging == false {
                 let val = trimmed.replacingOccurrences(of: "Charging:", with: "").trimmingCharacters(in: .whitespaces)
                 if val.lowercased() == "yes" { m.isCharging = true }
+            } else if trimmed.hasPrefix("Connected:") && m.onACPower == false {
+                let val = trimmed.replacingOccurrences(of: "Connected:", with: "").trimmingCharacters(in: .whitespaces)
+                if val.lowercased() == "yes" { m.onACPower = true }
             }
         }
+        m.hasBattery = foundIOKitBattery || sawSPPowerBattery
+        if !m.hasBattery {
+            m.batteryCondition = "No Battery (Desktop Mac)"
+        }
 
-        // Memory
+        // Memory, Swap & Pressure
         let memBytesStr = runShell("/usr/sbin/sysctl", args: ["-n", "hw.memsize"]).trimmingCharacters(in: .whitespacesAndNewlines)
         if let memBytes = Int64(memBytesStr) {
             m.memoryTotalGB = Int(memBytes / (1024 * 1024 * 1024))
         }
+        let pageSizeStr = runShell("/usr/sbin/sysctl", args: ["-n", "vm.pagesize"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let pageSizeBytes = Double(pageSizeStr) ?? 16384.0
+        let pageSizeGB = pageSizeBytes / (1024.0 * 1024.0 * 1024.0)
+
         let vmOut = runShell("/usr/bin/vm_stat", args: [])
         var activePages: Double = 0
         var wiredPages: Double = 0
         var compressedPages: Double = 0
+        var swapoutsCount: Int64 = 0
         for line in vmOut.components(separatedBy: .newlines) {
             if line.contains("Pages active:") {
                 activePages = parseVmStatNumber(line)
@@ -469,29 +647,147 @@ final class SystemScanner: ObservableObject {
                 wiredPages = parseVmStatNumber(line)
             } else if line.contains("Pages occupied by compressor:") {
                 compressedPages = parseVmStatNumber(line)
+            } else if line.contains("Swapouts:") {
+                swapoutsCount = Int64(parseVmStatNumber(line))
             }
         }
-        let pageSizeGB = 16384.0 / (1024.0 * 1024.0 * 1024.0)
         m.memoryActiveGB = (activePages + wiredPages) * pageSizeGB
         m.memoryCompressedGB = compressedPages * pageSizeGB
+        m.memorySwapoutsCount = swapoutsCount
+        if let prev = previousSwapouts, prev > 0, swapoutsCount >= prev {
+            m.memorySwapoutsDelta = swapoutsCount - prev
+        }
 
-        // Top CPU processes
-        let psOut = runShell("/bin/ps", args: ["-Aceo", "pcpu,pmem,comm", "-r"])
+        let swapRaw = runShell("/usr/sbin/sysctl", args: ["-n", "vm.swapusage"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedSwap = parseSwapUsage(swapRaw)
+        m.memorySwapUsedGB = parsedSwap.usedGB
+        m.memorySwapTotalGB = parsedSwap.totalGB
+
+        let pressureStr = runShell("/usr/sbin/sysctl", args: ["-n", "kern.memorystatus_vm_pressure_level"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        switch Int(pressureStr) {
+        case 4: m.memoryPressureLevel = "Critical"
+        case 2: m.memoryPressureLevel = "Warning"
+        default: m.memoryPressureLevel = "Normal"
+        }
+
+        // Thermal & Power Telemetry (Apple Silicon safe)
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: m.thermalState = "Nominal"
+        case .fair: m.thermalState = "Fair"
+        case .serious: m.thermalState = "Serious"
+        case .critical: m.thermalState = "Critical"
+        @unknown default: m.thermalState = "Nominal"
+        }
+        m.lowPowerModeEnabled = ProcessInfo.processInfo.isLowPowerModeEnabled
+
+        let pmCustomOut = runShell("/usr/bin/pmset", args: ["-g", "custom"])
+        var inBatteryProfile = false
+        for line in pmCustomOut.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("Battery Power:") {
+                inBatteryProfile = true
+            } else if trimmed.hasPrefix("AC Power:") {
+                inBatteryProfile = false
+            } else if inBatteryProfile {
+                let parts = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+                if parts.count >= 2 {
+                    if parts[0] == "tcpkeepalive" {
+                        m.tcpKeepAliveOnBattery = (parts[1] == "1")
+                    } else if parts[0] == "powernap" {
+                        m.powerNapOnBattery = (parts[1] == "1")
+                    }
+                }
+            }
+        }
+
+        let assertionsOut = runShell("/usr/bin/pmset", args: ["-g", "assertions"])
+        var activeAssertions: [String] = []
+        for line in assertionsOut.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("pid ") && (trimmed.contains("PreventUserIdleSystemSleep") || trimmed.contains("PreventSystemSleep")) {
+                if let parenOpen = trimmed.firstIndex(of: "("),
+                   let parenClose = trimmed.firstIndex(of: ")"),
+                   parenOpen < parenClose {
+                    let holder = String(trimmed[trimmed.index(after: parenOpen)..<parenClose])
+                    if !holder.isEmpty && !activeAssertions.contains(holder) {
+                        activeAssertions.append(holder)
+                    }
+                }
+            }
+        }
+        m.sleepPreventingAssertions = Array(activeAssertions.prefix(6))
+
+        // Optional NVMe SMART wear via smartctl if installed
+        if FileManager.default.fileExists(atPath: "/opt/homebrew/bin/smartctl") {
+            let smartOut = runShell("/opt/homebrew/bin/smartctl", args: ["-j", "-a", "disk0"])
+            if let data = smartOut.data(using: .utf8),
+               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let nvme = root["nvme_smart_health_information_log"] as? [String: Any] {
+                m.ssdPercentageUsed = nvme["percentage_used"] as? Int
+                m.ssdMediaErrors = nvme["media_errors"] as? Int
+                if let unitsWritten = nvme["data_units_written"] as? Double {
+                    m.ssdDataUnitsWrittenTB = (unitsWritten * 512_000.0) / 1_000_000_000_000.0
+                }
+            }
+        }
+
+        // Apple Silicon Architecture Audit (Running Rosetta 2 processes + /Applications binary audit)
+        var rosettaProcs: [String] = []
+        for app in NSWorkspace.shared.runningApplications {
+            if app.executableArchitecture == NSBundleExecutableArchitectureX86_64 {
+                let name = app.localizedName ?? app.bundleURL?.deletingPathExtension().lastPathComponent ?? "Intel Process"
+                if !rosettaProcs.contains(name) {
+                    rosettaProcs.append(name)
+                }
+            }
+        }
+        m.rosettaRunningProcesses = rosettaProcs.sorted()
+
+        var intelOnlyCount = 0
+        var universalCount = 0
+        if let appEntries = try? FileManager.default.contentsOfDirectory(atPath: "/Applications") {
+            for entry in appEntries where entry.hasSuffix(".app") {
+                if let bundle = Bundle(path: "/Applications/\(entry)"),
+                   let archs = bundle.executableArchitectures {
+                    let hasArm64 = archs.contains(NSNumber(value: NSBundleExecutableArchitectureARM64))
+                    let hasX86 = archs.contains(NSNumber(value: NSBundleExecutableArchitectureX86_64))
+                    if hasX86 && !hasArm64 {
+                        intelOnlyCount += 1
+                    } else if hasX86 && hasArm64 {
+                        universalCount += 1
+                    }
+                }
+            }
+        }
+        m.intelOnlyAppsCount = intelOnlyCount
+        m.universalAppsCount = universalCount
+
+        // Top CPU/Sustained & Top RAM Processes
+        m.topCPUProcesses = parseProcessList(runShell("/bin/ps", args: ["-Aceo", "pid,rss,pmem,pcpu,cputime,comm", "-r"]))
+        m.topMemoryProcesses = parseProcessList(runShell("/bin/ps", args: ["-Aceo", "pid,rss,pmem,pcpu,cputime,comm", "-m"]))
+
+        return m
+    }
+
+    nonisolated private static func parseProcessList(_ psOut: String) -> [ProcessSummary] {
         let lines = psOut.components(separatedBy: .newlines).dropFirst()
         var procs: [ProcessSummary] = []
         for line in lines.prefix(6) {
-            let parts = line.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
-            if parts.count == 3 {
+            let parts = line.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 5, omittingEmptySubsequences: true)
+            if parts.count == 6 {
+                let pid = Int32(parts[0]) ?? 0
+                let rssKB = Double(parts[1]) ?? 0
                 procs.append(ProcessSummary(
-                    name: String(parts[2]),
-                    cpuPercent: "\(parts[0])%",
-                    memPercent: "\(parts[1])%"
+                    pid: pid,
+                    name: String(parts[5]),
+                    cpuPercent: "\(parts[3])%",
+                    memPercent: "\(parts[2])%",
+                    rssMB: rssKB / 1024.0,
+                    cpuTime: String(parts[4])
                 ))
             }
         }
-        m.topCPUProcesses = procs
-
-        return m
+        return procs
     }
 
     nonisolated private static func parseVmStatNumber(_ line: String) -> Double {
@@ -536,6 +832,19 @@ final class SystemScanner: ObservableObject {
                 safety: .safe,
                 actionType: .thinLocalSnapshots,
                 isSelected: true
+            ))
+        } else if purgeableBytes >= 2_000_000_000 {
+            list.append(CleanupRecommendation(
+                id: "apfs-purgeable-non-snapshot",
+                title: "APFS System-Managed Purgeable Space",
+                subtitle: "Purgeable space on / (0 local snapshots)",
+                explanation: "macOS is holding purgeable APFS blocks (iCloud Drive evictions, system caches, or APFS reclaimable space). macOS automatically reclaims this when free space gets low; click Reveal to inspect '/' storage in Finder.",
+                path: "/System/Volumes/Data",
+                sizeBytes: purgeableBytes,
+                category: .purgeableAndSnapshots,
+                safety: .review,
+                actionType: .revealOnly,
+                isSelected: false
             ))
         }
 
@@ -589,7 +898,7 @@ final class SystemScanner: ObservableObject {
                 id: "ai-codex-support",
                 title: "Codex AI Application Support Store",
                 subtitle: "~/Library/Application Support/Codex",
-                explanation: "Local data and caches stored by Codex (172 MB). Review before removing if you actively use Codex.",
+                explanation: "Local data and caches stored by Codex. Review before removing if you actively use Codex.",
                 path: "\(homeDir)/Library/Application Support/Codex",
                 category: .aiClutter,
                 safety: .review,
@@ -653,6 +962,61 @@ final class SystemScanner: ObservableObject {
                 action: .trashContents,
                 defaultSelected: true
             ),
+            (
+                id: "xcode-archives",
+                title: "Xcode App Store / Ad-Hoc Archives",
+                subtitle: "~/Library/Developer/Xcode/Archives",
+                explanation: "Archived app builds created for distribution. Review before removing if you still need older dSYMs or build archives.",
+                path: "\(homeDir)/Library/Developer/Xcode/Archives",
+                category: .developer,
+                safety: .review,
+                action: .revealOnly,
+                defaultSelected: false
+            ),
+            (
+                id: "xcode-previews",
+                title: "Xcode SwiftUI Previews Cache",
+                subtitle: "~/Library/Developer/Xcode/UserData/Previews",
+                explanation: "Cached simulator data used for SwiftUI live previews. Safe to clear; Xcode recreates previews on demand.",
+                path: "\(homeDir)/Library/Developer/Xcode/UserData/Previews",
+                category: .developer,
+                safety: .safe,
+                action: .trashContents,
+                defaultSelected: true
+            ),
+            (
+                id: "xcode-watchos-support",
+                title: "Xcode watchOS DeviceSupport Symbols",
+                subtitle: "~/Library/Developer/Xcode/watchOS DeviceSupport",
+                explanation: "Debug symbols downloaded for Apple Watch builds. Safe to clear when not actively debugging watchOS apps.",
+                path: "\(homeDir)/Library/Developer/Xcode/watchOS DeviceSupport",
+                category: .developer,
+                safety: .safe,
+                action: .trashContents,
+                defaultSelected: true
+            ),
+            (
+                id: "xcode-tvos-support",
+                title: "Xcode tvOS DeviceSupport Symbols",
+                subtitle: "~/Library/Developer/Xcode/tvOS DeviceSupport",
+                explanation: "Debug symbols downloaded for Apple TV builds. Safe to clear when not actively debugging tvOS apps.",
+                path: "\(homeDir)/Library/Developer/Xcode/tvOS DeviceSupport",
+                category: .developer,
+                safety: .safe,
+                action: .trashContents,
+                defaultSelected: true
+            ),
+            (
+                id: "xcode-visionos-support",
+                title: "Xcode visionOS DeviceSupport Symbols",
+                subtitle: "~/Library/Developer/Xcode/visionOS DeviceSupport",
+                explanation: "Debug symbols downloaded for visionOS builds. Safe to clear when not actively debugging visionOS apps.",
+                path: "\(homeDir)/Library/Developer/Xcode/visionOS DeviceSupport",
+                category: .developer,
+                safety: .safe,
+                action: .trashContents,
+                defaultSelected: true
+            ),
 
             // 3. System Junk, App Caches & Logs
             (
@@ -676,6 +1040,28 @@ final class SystemScanner: ObservableObject {
                 safety: .safe,
                 action: .trashContents,
                 defaultSelected: true
+            ),
+            (
+                id: "chrome-service-worker-cache",
+                title: "Chrome Service Worker & CacheStorage",
+                subtitle: "~/Library/Application Support/Google/Chrome/Default/Service Worker/CacheStorage",
+                explanation: "Cached offline web-app bundles inside Chrome. Safe to clear; web apps re-cache assets when opened.",
+                path: "\(homeDir)/Library/Application Support/Google/Chrome/Default/Service Worker/CacheStorage",
+                category: .cachesAndLogs,
+                safety: .safe,
+                action: .trashContents,
+                defaultSelected: false
+            ),
+            (
+                id: "chrome-code-cache",
+                title: "Chrome V8 JavaScript Code Cache",
+                subtitle: "~/Library/Application Support/Google/Chrome/Default/Code Cache",
+                explanation: "Compiled JavaScript/WebAssembly bytecode cache stored by Chrome. Safe to clear when Chrome is closed.",
+                path: "\(homeDir)/Library/Application Support/Google/Chrome/Default/Code Cache",
+                category: .cachesAndLogs,
+                safety: .safe,
+                action: .trashContents,
+                defaultSelected: false
             ),
             (
                 id: "geoservices-cache",
@@ -749,7 +1135,7 @@ final class SystemScanner: ObservableObject {
                 id: "mail-storage",
                 title: "Apple Mail Local Mailbox Store",
                 subtitle: "~/Library/Mail",
-                explanation: "Local cached emails and attachments (1.2 GB). Click Reveal in Finder to inspect before removing anything.",
+                explanation: "Local cached emails and attachments. Click Reveal in Finder to inspect before removing anything.",
                 path: "\(homeDir)/Library/Mail",
                 category: .mailAndMessages,
                 safety: .caution,
@@ -760,7 +1146,7 @@ final class SystemScanner: ObservableObject {
                 id: "messages-attachments",
                 title: "Messages (iMessage) Local Attachments",
                 subtitle: "~/Library/Messages/Attachments",
-                explanation: "Photos, videos, and files sent or received in Messages (988 MB). Reveal in Finder to review or clean old media.",
+                explanation: "Photos, videos, and files sent or received in Messages. Reveal in Finder to review or clean old media.",
                 path: "\(homeDir)/Library/Messages/Attachments",
                 category: .mailAndMessages,
                 safety: .review,
@@ -781,13 +1167,46 @@ final class SystemScanner: ObservableObject {
                 defaultSelected: false
             ),
 
-            // 6. App Storage & Containers
+            // 6. App Storage, VMs & iCloud Containers
             (
-                id: "overcast-podcasts",
-                title: "Overcast Downloaded Podcast Episodes",
-                subtitle: "Offline audio files stored by Overcast (fm.overcast.overcast)",
-                explanation: "Overcast is storing downloaded podcast episodes in its container. Review in Overcast settings or clean if you no longer need offline episodes.",
-                path: "\(homeDir)/Library/Containers/EFD5119B-2596-4689-9BD1-F8A890CD639F",
+                id: "icloud-drive-cache",
+                title: "iCloud Drive Local Cache (Mobile Documents)",
+                subtitle: "~/Library/Mobile Documents",
+                explanation: "Locally downloaded iCloud Drive files. Use 'Remove Download' in Finder rather than deleting files here.",
+                path: "\(homeDir)/Library/Mobile Documents",
+                category: .appStorage,
+                safety: .caution,
+                action: .revealOnly,
+                defaultSelected: false
+            ),
+            (
+                id: "docker-vm-store",
+                title: "Docker Desktop Disk Images & Containers",
+                subtitle: "~/Library/Containers/com.docker.docker",
+                explanation: "Docker VM disk images and container layers can consume many gigabytes. Review in Docker Desktop before pruning.",
+                path: "\(homeDir)/Library/Containers/com.docker.docker",
+                category: .appStorage,
+                safety: .review,
+                action: .revealOnly,
+                defaultSelected: false
+            ),
+            (
+                id: "utm-vm-store",
+                title: "UTM Virtual Machines",
+                subtitle: "~/Library/Containers/com.utmapp.UTM/Data/Documents",
+                explanation: "Virtual machine disk images managed by UTM. Review old VMs before removing.",
+                path: "\(homeDir)/Library/Containers/com.utmapp.UTM/Data/Documents",
+                category: .appStorage,
+                safety: .review,
+                action: .revealOnly,
+                defaultSelected: false
+            ),
+            (
+                id: "vmware-fusion-vms",
+                title: "VMware Fusion Virtual Machines",
+                subtitle: "~/Virtual Machines.localized",
+                explanation: "Virtual machine bundles stored by VMware Fusion. Reveal in Finder to review large VM images.",
+                path: "\(homeDir)/Virtual Machines.localized",
                 category: .appStorage,
                 safety: .review,
                 action: .revealOnly,
@@ -859,6 +1278,7 @@ final class SystemScanner: ObservableObject {
                 if entry == "com.chip.maccare" || entry.hasPrefix(".") { continue }
                 let fullPath = URL(fileURLWithPath: "\(userCachesDir)/\(entry)").standardized.path
                 if coveredPaths.contains(fullPath) { continue }
+                coveredPaths.insert(fullPath)
                 let bytes = directorySizeBytes(fullPath)
                 if bytes >= 5_000_000 {
                     list.append(CleanupRecommendation(
@@ -872,6 +1292,74 @@ final class SystemScanner: ObservableObject {
                         safety: .safe,
                         actionType: .trashContents,
                         isSelected: true
+                    ))
+                }
+            }
+        }
+
+        // Dynamically scan ~/.cache for large CLI/AI/compiler caches >= 25 MB (e.g., codex-runtimes, clang, outlines)
+        let dotCacheDir = "\(homeDir)/.cache"
+        if let dotEntries = try? FileManager.default.contentsOfDirectory(atPath: dotCacheDir) {
+            for entry in dotEntries where !entry.hasPrefix(".") {
+                let fullPath = URL(fileURLWithPath: "\(dotCacheDir)/\(entry)").standardized.path
+                if coveredPaths.contains(fullPath) { continue }
+                coveredPaths.insert(fullPath)
+                let bytes = directorySizeBytes(fullPath)
+                if bytes >= 25_000_000 {
+                    let lower = entry.lowercased()
+                    let isAI = lower.contains("codex") || lower.contains("huggingface") || lower.contains("outlines") || lower.contains("ollama") || lower.contains("lmstudio") || lower.contains("torch") || lower.contains("whisper")
+                    let isDev = lower.contains("clang") || lower.contains("go-build") || lower.contains("cargo") || lower.contains("pip") || lower.contains("npm") || lower.contains("uv")
+                    let category: RecommendationCategory = isAI ? .aiClutter : (isDev ? .developer : .cachesAndLogs)
+                    list.append(CleanupRecommendation(
+                        id: "dyn-dotcache-\(lower)",
+                        title: "User Tool Cache: ~/.cache/\(entry)",
+                        subtitle: "CLI / AI / Developer cache in ~/.cache",
+                        explanation: "Cached tool/runtime artifacts in ~/.cache/\(entry). Review before trashing to avoid re-downloading large runtimes or model weights.",
+                        path: fullPath,
+                        sizeBytes: bytes,
+                        category: category,
+                        safety: .review,
+                        actionType: .trashContents,
+                        isSelected: false
+                    ))
+                }
+            }
+        }
+
+        // Dynamically audit oversized App Support & Sandboxed Containers (>= 250 MB) for Reveal-in-Finder awareness
+        let largeContainerParents: [(dir: String, label: String)] = [
+            ("\(homeDir)/Library/Application Support", "Application Support"),
+            ("\(homeDir)/Library/Containers", "Sandboxed App Container")
+        ]
+        for target in largeContainerParents {
+            guard let entries = try? FileManager.default.contentsOfDirectory(atPath: target.dir) else { continue }
+            for entry in entries where !entry.hasPrefix(".") {
+                if entry == "MacCare" || entry == "com.chip.maccare" { continue }
+                let fullPath = URL(fileURLWithPath: "\(target.dir)/\(entry)").standardized.path
+                if coveredPaths.contains(fullPath) { continue }
+                if coveredPaths.contains(where: { $0.hasPrefix(fullPath + "/") }) { continue }
+                let bytes = directorySizeBytes(fullPath)
+                if bytes >= 250_000_000 {
+                    var resolvedName = entry
+                    if target.dir.hasSuffix("/Containers") {
+                        let metaPath = "\(fullPath)/.com.apple.containermanagerd.metadata.plist"
+                        if let meta = NSDictionary(contentsOfFile: metaPath),
+                           let mcId = meta["MCMMetadataIdentifier"] as? String,
+                           !mcId.isEmpty {
+                            resolvedName = mcId
+                        }
+                    }
+                    list.append(CleanupRecommendation(
+                        id: "dyn-appstore-\(resolvedName.lowercased())-\(entry.prefix(8))",
+                        title: "Large \(target.label): \(resolvedName)",
+                        subtitle: fullPath.replacingOccurrences(of: homeDir, with: "~"),
+                        explanation: "Heavy app data or offline container storage on your SSD. Click 'Reveal in Finder' or manage inside the app before deleting.",
+                        path: fullPath,
+                        sizeBytes: bytes,
+                        category: .appStorage,
+                        safety: .review,
+                        actionType: .revealOnly,
+                        isSelected: false
                     ))
                 }
             }
@@ -947,7 +1435,20 @@ final class SystemScanner: ObservableObject {
             ))
         }
 
-        // 2. Collect LaunchAgents & LaunchDaemons
+        // 2. Collect LaunchAgents & LaunchDaemons + active running/KeepAlive telemetry
+        let launchctlListOut = runShell("/bin/launchctl", args: ["list"])
+        var runningLabels = Set<String>()
+        for line in launchctlListOut.components(separatedBy: .newlines).dropFirst() {
+            let parts = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            if parts.count >= 3 {
+                let pidCol = parts[0]
+                let labelCol = parts[2]
+                if pidCol != "-" {
+                    runningLabels.insert(labelCol)
+                }
+            }
+        }
+
         let directories: [(String, String, StartupItemKind)] = [
             ("\(homeDir)/Library/LaunchAgents", "User LaunchAgent", .userAgent),
             ("/Library/LaunchAgents", "System LaunchAgent", .systemAgent),
@@ -965,6 +1466,12 @@ final class SystemScanner: ObservableObject {
                    let mod = attrs[.modificationDate] as? Date {
                     dateStr = mod.formatted(date: .abbreviated, time: .omitted)
                 }
+                let plistDict = NSDictionary(contentsOfFile: fullPath) as? [String: Any]
+                let label = (plistDict?["Label"] as? String) ?? file.replacingOccurrences(of: ".plist", with: "")
+                let keepAliveVal = plistDict?["KeepAlive"]
+                let isKeepAlive = (keepAliveVal as? Bool) == true || (keepAliveVal is [String: Any])
+                let isRunning: Bool? = runningLabels.contains(label) ? true : (kind == .userAgent ? false : nil)
+
                 items.append(StartupItem(
                     name: file,
                     scope: scope,
@@ -972,7 +1479,9 @@ final class SystemScanner: ObservableObject {
                     path: fullPath,
                     isKnownTrusted: trusted,
                     vendor: vendor,
-                    modifiedDate: dateStr
+                    modifiedDate: dateStr,
+                    isRunning: isRunning,
+                    isKeepAlive: isKeepAlive
                 ))
             }
         }

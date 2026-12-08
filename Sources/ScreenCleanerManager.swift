@@ -18,6 +18,22 @@ final class ScreenCleanerManager: ObservableObject {
     private var overlayWindows: [NSWindow] = []
     private var countdownTimer: Timer?
     private var eventMonitor: Any?
+    private var globalEventMonitor: Any?
+    private var resignActiveObserver: NSObjectProtocol?
+    private var activeDurationSeconds: Int = 120
+
+    deinit {
+        countdownTimer?.invalidate()
+        if let monitor = eventMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+        if let globalMonitor = globalEventMonitor {
+            NSEvent.removeMonitor(globalMonitor)
+        }
+        if let observer = resignActiveObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
 
     var formattedRemainingTime: String {
         let mins = remainingSeconds / 60
@@ -27,7 +43,8 @@ final class ScreenCleanerManager: ObservableObject {
 
     func startCleaning(durationSeconds: Int? = nil) {
         guard !isActive else { return }
-        let total = durationSeconds ?? selectedDurationSeconds
+        let total = max(1, durationSeconds ?? selectedDurationSeconds)
+        activeDurationSeconds = total
         remainingSeconds = total
         isActive = true
         statusMessage = nil
@@ -98,6 +115,29 @@ final class ScreenCleanerManager: ObservableObject {
             return event
         }
 
+        // Global fallback monitor for ⌘ + Esc in case another window briefly steals focus
+        globalEventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if event.keyCode == 53 && flags.contains(.command) {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.isActive else { return }
+                    self.stopCleaning(reason: "Screen Cleaner stopped via ⌘ + Esc.")
+                }
+            }
+        }
+
+        // Never trap the user behind .screenSaver overlays if another app or system alert steals focus
+        resignActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self = self, self.isActive else { return }
+                self.stopCleaning(reason: "Screen Cleaner exited automatically because another app took focus.")
+            }
+        }
+
         // Start 1-second countdown timer
         countdownTimer?.invalidate()
         countdownTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
@@ -106,7 +146,8 @@ final class ScreenCleanerManager: ObservableObject {
                 if self.remainingSeconds > 1 {
                     self.remainingSeconds -= 1
                 } else {
-                    self.stopCleaning(reason: "2-minute Screen Cleaner timer finished.")
+                    let mins = max(1, self.activeDurationSeconds / 60)
+                    self.stopCleaning(reason: "\(mins)-minute Screen Cleaner timer finished.")
                 }
             }
         }
@@ -122,6 +163,14 @@ final class ScreenCleanerManager: ObservableObject {
         if let monitor = eventMonitor {
             NSEvent.removeMonitor(monitor)
             eventMonitor = nil
+        }
+        if let globalMonitor = globalEventMonitor {
+            NSEvent.removeMonitor(globalMonitor)
+            globalEventMonitor = nil
+        }
+        if let observer = resignActiveObserver {
+            NotificationCenter.default.removeObserver(observer)
+            resignActiveObserver = nil
         }
 
         let windowsToClose = overlayWindows

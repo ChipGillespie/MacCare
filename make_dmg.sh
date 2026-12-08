@@ -4,7 +4,7 @@ set -e
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_BUNDLE="$PROJECT_DIR/build/MacCare.app"
 STAGING_DIR="$PROJECT_DIR/build/dmg_staging"
-VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PROJECT_DIR/Info.plist" 2>/dev/null || echo "2.3")"
+VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PROJECT_DIR/Info.plist" 2>/dev/null || echo "2.6")"
 DMG_PATH="$PROJECT_DIR/build/MacCare-v${VERSION}.dmg"
 
 if [ ! -d "$APP_BUNDLE" ]; then
